@@ -19,6 +19,7 @@ from rgbhub.core.settings_schema import DEFAULTS
 from rgbhub.platforms import gnome
 from rgbhub.platforms.gnome import gnome_migrate
 from rgbhub.platforms.gnome.gnome_migrate import (
+    FINGERPRINT,
     NEW_PATH,
     OLD_PATH,
     MigrationError,
@@ -72,6 +73,11 @@ def dumps(new="", old=""):
     return dump, asked
 
 
+def settings_in(file):
+    """What the file says, without the note about what was taken over."""
+    return {k: v for k, v in json.loads(file.read_text()).items() if k != FINGERPRINT}
+
+
 @pytest.fixture
 def file(tmp_path):
     return tmp_path / "config" / "rgbhub" / "settings.json"
@@ -93,10 +99,11 @@ def test_first_start_migrates_dconf_once(file):
     )
     migrate_once(file, dump=dump)
     expected = {"lcd-brightness": 90, "zone-colours": {"RAM/Stick 1": "#DC8ADD"}}
-    assert json.loads(file.read_text()) == expected
+    assert settings_in(file) == expected
     assert asked == [NEW_PATH]
+    text = file.read_text()
     migrate_once(file, dump=dump)
-    assert asked == [NEW_PATH] and json.loads(file.read_text()) == expected
+    assert file.read_text() == text  # nothing new in dconf: nothing to do
 
 
 def test_every_setting_keeps_its_value(file):
@@ -123,13 +130,11 @@ def test_keys_dconf_does_not_list_or_holds_empty_are_the_defaults(file):
         "lcd-brightness": "80",
         "default-look": "'{}'",
     }
-    dump, asked = dumps(text_of(**empty))
+    dump, _ = dumps(text_of(**empty))
     migrate_once(file, dump=dump)
-    assert json.loads(file.read_text()) == {}
+    assert settings_in(file) == {}  # done is done, also when nothing differs
     settings = JsonSettings(file)
     assert all(settings.get(key) == default for key, default in DEFAULTS.items())
-    migrate_once(file, dump=dump)
-    assert asked == [NEW_PATH]  # done is done, also when nothing differs
 
 
 @pytest.mark.parametrize("text", ['{"lcd-brightness": 10}\n', "{ a typo", ""])
@@ -174,7 +179,7 @@ def test_omenrgb_keys_migrated_when_no_rgbhub_keys(file):
         ),
     )
     migrate_once(file, dump=dump)
-    data = json.loads(file.read_text())
+    data = settings_in(file)
     look = json.loads(data.pop("default-look"))  # what they had is the first Default
     assert data == {
         "auto-devices": {"OMEN-PC": True, "IQUNIX-KEYBOARD": True},
@@ -208,7 +213,7 @@ def test_bad_dconf_value_skipped_rest_kept(file, caplog):
         )
     )
     migrate_once(file, dump=dump)
-    assert json.loads(file.read_text()) == {"lcd-image": "/pics/cat.png"}
+    assert settings_in(file) == {"lcd-image": "/pics/cat.png"}
     logged = " ".join(r.getMessage() for r in caplog.records)
     for key in ("device-modes", "zone-colours", "lcd-enabled", "device-speeds", "lcd-fit"):
         assert key in logged
@@ -217,7 +222,7 @@ def test_bad_dconf_value_skipped_rest_kept(file, caplog):
 def test_only_the_folder_asked_for_is_read(file):
     text = text_of(**{"lcd-brightness": "90"}) + "\n[sub]\nlcd-brightness=5\n"
     migrate_once(file, dump=dumps(text)[0])
-    assert json.loads(file.read_text()) == {"lcd-brightness": 90}
+    assert settings_in(file) == {"lcd-brightness": 90}
 
 
 @pytest.mark.parametrize("text", ["something went wrong", "[/]\nlcd-fit=fi\nlcd-image='/pi"])
@@ -226,7 +231,7 @@ def test_unreadable_output_writes_nothing_so_a_later_start_can_try_again(file, t
         migrate_once(file, dump=dumps(text)[0])
     assert not file.exists()
     migrate_once(file, dump=dumps(text_of(**{"lcd-brightness": "90"}))[0])
-    assert json.loads(file.read_text()) == {"lcd-brightness": 90}
+    assert settings_in(file) == {"lcd-brightness": 90}
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root may write anywhere")
@@ -240,6 +245,98 @@ def test_a_folder_that_cannot_be_written_is_a_failed_migration(file):
     finally:
         file.parent.chmod(0o700)
     assert list(file.parent.iterdir()) == []
+
+
+# --- back to an older version, and forward again -----------------------------------
+
+
+def start(file, **keys):
+    migrate_once(file, dump=dumps(text_of(**{k.replace("_", "-"): v for k, v in keys.items()}))[0])
+
+
+def test_a_look_changed_after_going_back_is_taken_over_again(file):
+    start(file, lcd_brightness="90", lcd_fit="'fit'")
+    store = JsonSettings(file)  # the hub runs, clears a request, and is asked nothing else
+    store.set("default-action", "save")
+    store.set("default-action", "")
+    data = json.loads(file.read_text())
+    file.write_text(json.dumps({**data, "_note": [1], "newer-setting": 5}))
+    # The older version ran, and the owner chose another look in its window.
+    start(file, lcd_brightness="40", zone_colours="{'RAM/Stick 1': '#00FF00'}", status="'{}'")
+    expected = {
+        "lcd-brightness": 40,
+        "zone-colours": {"RAM/Stick 1": "#00FF00"},
+        "_note": [1],
+        "newer-setting": 5,
+    }
+    assert settings_in(file) == expected
+    start(file, lcd_brightness="50")  # and the same once more
+    assert settings_in(file) == {"lcd-brightness": 50, "_note": [1], "newer-setting": 5}
+
+
+def test_everything_back_to_its_default_is_taken_over_too(file):
+    start(file, lcd_brightness="90")
+    start(file, lcd_brightness="80")
+    assert settings_in(file) == {}
+
+
+def test_only_the_owners_choices_in_dconf_count(file):
+    start(file, lcd_brightness="90", focused_app="'a'", status="'{}'")
+    text = file.read_text()
+    start(file, lcd_brightness="90", focused_app="'b'", default_action="'save'", lcd_fit="'fill'")
+    assert file.read_text() == text
+
+
+def test_changed_on_both_sides_keeps_the_file_and_says_so_once(file, caplog):
+    start(file, lcd_brightness="90")
+    JsonSettings(file).set("lcd-fit", "fit")
+    for _ in range(3):
+        start(file, lcd_brightness="40")
+    assert settings_in(file) == {"lcd-brightness": 90, "lcd-fit": "fit"}
+    assert sum("older version" in r.getMessage() for r in caplog.records) == 1
+
+
+@pytest.mark.parametrize("text", ['{"lcd-brightness": 90}', '{"_x": 1, ', "[1]", ""])
+def test_a_file_without_a_fingerprint_is_never_touched(file, text):
+    file.parent.mkdir(parents=True)
+    file.write_text(text)
+    dump, asked = dumps(text_of(**{"lcd-brightness": "40"}))
+    migrate_once(file, dump=dump)
+    assert file.read_text() == text and asked == []
+
+
+def test_dconf_unreadable_with_a_file_starts_normally(file):
+    start(file, lcd_brightness="90")
+    text = file.read_text()
+
+    def dump(_path):
+        raise MigrationError("no answer")
+
+    migrate_once(file, dump=dump)
+    assert file.read_text() == text
+
+
+def test_dconf_emptied_afterwards_changes_nothing(file):
+    # Cleaned up by hand; not even OmenRGB-Controller's older settings count then.
+    start(file, lcd_brightness="90")
+    text = file.read_text()
+    dump, _ = dumps("", text_of(**{"lights-brightness": "5"}))
+    migrate_once(file, dump=dump)
+    assert file.read_text() == text
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may write anywhere")
+def test_a_second_taking_over_that_cannot_be_saved_does_not_stop_the_hub(file):
+    start(file, lcd_brightness="90")
+    text = file.read_text()
+    file.parent.chmod(0o500)
+    try:
+        start(file, lcd_brightness="40")
+    finally:
+        file.parent.chmod(0o700)
+    assert file.read_text() == text
+    start(file, lcd_brightness="40")
+    assert settings_in(file) == {"lcd-brightness": 40}
 
 
 # --- running dconf ---------------------------------------------------------------
@@ -306,7 +403,7 @@ def test_the_real_dconf_program_on_a_made_up_database(tmp_path, monkeypatch, fil
     settings = JsonSettings(file)
     assert settings.get("lcd-image") == EVERY_KEY["lcd-image"][1]
     assert settings.get("default-look") == LOOK
-    assert set(json.loads(file.read_text())) == set(EVERY_KEY)
+    assert set(settings_in(file)) == set(EVERY_KEY)
 
 
 # --- the platform's start --------------------------------------------------------
@@ -361,3 +458,13 @@ def test_the_hub_does_not_start_while_old_settings_cannot_be_read(
     assert gnome.main([]) == 1  # systemd and Konfusion then start it again
     assert started == [] and not file.exists()
     assert any("no answer" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("reported", [True, False])
+def test_a_focus_report_that_is_already_there_counts(started, monkeypatch, tmp_path, reported):
+    monkeypatch.setattr(gnome_migrate, "dconf_dump", dumps()[0])
+    if reported:
+        (tmp_path / "run").mkdir()
+        (tmp_path / "run" / "focused-app").write_text("firefox.desktop\n")
+    gnome.main([])
+    assert started[0]._focus_report_wait_s == (None if reported else gnome.FOCUS_REPORT_WAIT_S)

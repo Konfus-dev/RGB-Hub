@@ -160,10 +160,14 @@ def test_a_file_that_cannot_be_read_is_never_replaced(tmp_path, caplog):
         store.set("default-look", '{"lcd-brightness": 30}')
         assert path.read_text() == text
         assert store.get("default-look") == '{"lcd-brightness": 30}'  # still used meanwhile
-        assert any("not saved" in r.getMessage() for r in caplog.records)
+        assert any("not saved yet" in r.getMessage() for r in caplog.records)
         path.write_text('{"lcd-brightness": 40}')  # repaired
         store.set("lcd-fit", "fit")
-        assert json.loads(path.read_text()) == {"lcd-brightness": 40, "lcd-fit": "fit"}
+        assert json.loads(path.read_text()) == {
+            "lcd-brightness": 40,
+            "lcd-fit": "fit",
+            "default-look": '{"lcd-brightness": 30}',  # saved after all
+        }
 
 
 def test_an_empty_file_can_be_written_again(tmp_path):
@@ -185,3 +189,33 @@ def test_entries_we_do_not_understand_are_kept_when_writing(tmp_path):
     store.set("lcd-fit", "fit")
     store.set("lcd-fit", "fill")  # the default again: the bad value does not come back
     assert "lcd-fit" not in json.loads(path.read_text())
+
+
+def test_the_files_mode_is_kept(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text("{}")
+    path.chmod(0o600)
+    JsonSettings(path).set("lcd-brightness", 40)
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_hand_written_file_is_utf8_whatever_the_locale(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    path = tmp_path / "settings.json"
+    path.write_text('{"lcd-image": "/bilder/k\u00fcche.png"}', encoding="utf-8")
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); from pathlib import Path;"
+        "from rgbhub.core.json_store import JsonSettings;"
+        "print(ascii(JsonSettings(Path(sys.argv[2])).get('lcd-image')))"
+    )
+    service = str(Path(__file__).resolve().parents[1])
+    env = {**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"}
+    done = subprocess.run(
+        [sys.executable, "-B", "-c", code, service, str(path)],
+        env=env, capture_output=True, text=True, check=True,
+    )  # fmt: skip
+    assert done.stdout.strip() == r"'/bilder/k\xfcche.png'"

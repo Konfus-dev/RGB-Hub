@@ -321,11 +321,33 @@ def test_setup_only_loads_the_module():
     ]
 
 
+def other_uses_of_fcntl(text):
+    """Every mention of fcntl but the plain import and the four names a lock needs."""
+    allowed = {f"fcntl.{name}" for name in ("flock", "LOCK_EX", "LOCK_NB", "LOCK_UN")}
+    text = re.sub(r"^ *import fcntl$", "", text, flags=re.MULTILINE)
+    return [use for use in re.findall(r"\bfcntl\b(?:\s*\.\s*\w+)*", text) if use not in allowed]
+
+
 def test_fcntl_is_only_used_to_lock_a_file():
     text = dict(FILES)[FCNTL_FILE]
-    used = set(re.findall(r"\bfcntl\b(?:\.\w+)?", re.sub(r'""".*?"""', "", text, flags=re.DOTALL)))
-    assert used == {"fcntl", "fcntl.flock", "fcntl.LOCK_EX", "fcntl.LOCK_NB", "fcntl.LOCK_UN"}
+    assert "import fcntl\n" in text and other_uses_of_fcntl(text) == []
     assert "/dev" not in text
+
+
+@pytest.mark.parametrize(
+    "trick",
+    [
+        'getattr(fcntl, "io" + "ctl")(bus, 0x703, 0x61)',
+        "f = fcntl",
+        "import fcntl as f",
+        "import fcntl; f = fcntl",
+        "from fcntl import *",
+        "fcntl.flock.__self__",
+        "vars(fcntl)",
+    ],
+)
+def test_reaching_the_rest_of_fcntl_is_noticed(trick):
+    assert other_uses_of_fcntl(dict(FILES)[FCNTL_FILE] + trick + "\n") != []
 
 
 # --- programs the service may start --------------------------------------------

@@ -134,3 +134,60 @@ def test_a_subscriber_may_set_another_setting(tmp_path):
     store.set("lcd-fit", "fit")
     assert time.monotonic() - begun < 1
     assert json.loads(path.read_text()) == {"lcd-fit": "fit", "lcd-brightness": 10}
+
+
+@pytest.fixture
+def stuck(tmp_path, other, monkeypatch):
+    """A store whose changes cannot be saved, and a function that frees the lock."""
+    monkeypatch.setattr(json_store, "LOCK_WAIT_S", 0.05)
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"default-action": "load", "lcd-brightness": 30}))
+    store, holder = JsonSettings(path), other(path)
+
+    def free():
+        holder.kill()
+        holder.wait()
+
+    return path, store, free
+
+
+def test_a_request_that_could_not_be_cleared_does_not_come_back(stuck):
+    path, store, free = stuck
+    store.set("default-action", "")
+    seen = []
+    store.subscribe(seen.append)
+    # The owner makes a newer choice; the watch reports the file.
+    path.write_text(json.dumps({"default-action": "load", "lcd-brightness": 55}))
+    store.reload()
+    assert seen == ["lcd-brightness"] and store.get("default-action") == ""
+    free()
+    store.save_pending()
+    assert json.loads(path.read_text()) == {"lcd-brightness": 55}
+    assert seen == ["lcd-brightness"]
+
+
+def test_an_unsaved_change_is_saved_with_the_next_one(stuck):
+    path, store, free = stuck
+    store.set("lcd-brightness", 60)
+    store.set("lcd-brightness", 61)  # the last one counts
+    free()
+    store.set("lcd-fit", "fit")
+    data = json.loads(path.read_text())
+    assert data == {"default-action": "load", "lcd-brightness": 61, "lcd-fit": "fit"}
+
+
+def test_a_newer_value_in_the_file_wins_over_an_unsaved_one(stuck):
+    path, store, free = stuck
+    store.set("lcd-brightness", 60)
+    path.write_text(json.dumps({"lcd-brightness": 45}))
+    free()
+    store.save_pending()
+    assert store.get("lcd-brightness") == 45
+    assert json.loads(path.read_text()) == {"lcd-brightness": 45}
+
+
+def test_nothing_pending_means_no_work(tmp_path, monkeypatch):
+    store = JsonSettings(tmp_path / "settings.json")
+    monkeypatch.setattr(store, "_read", None)
+    store.save_pending()
+    assert list(tmp_path.iterdir()) == []

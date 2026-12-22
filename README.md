@@ -115,14 +115,18 @@ example:
 }
 ```
 
-With a mistake in the file the hub keeps the settings it had, says so in its
-log, and does not write to the file until it is repaired.
+With a mistake in the file the hub keeps the settings it had for as long as
+it runs, says so in its log, and does not write to the file until it is
+repaired. After a restart it has nothing to keep and shows the defaults; your
+file stays as it is.
 
 **Coming from a version with the button and window:** your settings, which
 GNOME kept in dconf, are taken over into that file at the first start, once.
 What is in dconf stays there. If dconf cannot be read, the hub does not start
 (rather than show other lights and start an empty file) and tries again; its
-log says why. If you delete the file later, the next start takes the old
+log says why. If you go back to such an older version for a while and change
+something there, the next update takes that over too, unless you also changed
+the file: then the file is kept and the log says so. If you delete the file later, the next start takes the old
 settings from dconf again. Until you log out and back in once, the old button
 is still there but opens nothing, and auto mode shows the look for "nothing in
 focus".

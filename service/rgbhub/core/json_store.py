@@ -40,9 +40,12 @@ LOCK_WAIT_S = 2.0
 
 def write_file(path: Path, text: str, sync: bool = False) -> None:
     """Replace `path` in one step, so nobody ever reads a half-written file.
-    `sync`: be sure it is on the disk before returning."""
+    An existing file's permissions stay. `sync`: be sure it is on the disk
+    before returning."""
     temporary = path.with_suffix(".tmp")
     with open(temporary, "w", encoding="utf-8") as file:
+        if path.exists():
+            os.chmod(temporary, path.stat().st_mode & 0o7777)  # before anything is in it
         file.write(text)
         if sync:
             file.flush()
@@ -66,13 +69,17 @@ class JsonSettings:
         self._kept: dict[str, Any] = {}  # entries in the file that we do not use
         self._lock_stuck = False  # another program held the lock for all of LOCK_WAIT_S
         self._saved: dict[str, Any] = self._read({})  # what the file says
+        # Set, but not in the file yet: key -> (value, what the file said then)
+        self._unsaved: dict[str, tuple[Any, Any]] = {}
         self._volatile: dict[str, Any] = {}
         self._subscribers: list[Callable[[str], None]] = []
 
     def get(self, key: str) -> Any:
         if key in self._volatile:
             return self._volatile[key]
-        return self._saved.get(key, self._defaults[key])
+        if key in self._unsaved:
+            return self._unsaved[key][0]
+        return self._in_file(key)
 
     def set(self, key: str, value: Any) -> None:
         if key in VOLATILE:
@@ -81,23 +88,50 @@ class JsonSettings:
                 self._tell(key)
             return
         before = self._values()
+        self._save({key: value})
+        # Only now that the lock is free: whoever is told may set something too.
+        self._tell_changes(before, last=key)
+
+    def save_pending(self) -> None:
+        """Try again to save what could not be saved. Call it now and then."""
+        if self._unsaved:
+            self.reload()
+
+    def _save(self, new: dict[str, Any]) -> None:
+        """Save `new`, and whatever could not be saved before. If that fails,
+        those values are still used, and saved later: at the next set(),
+        reload() or save_pending()."""
         try:
             with locked(self._path, 0 if self._lock_stuck else LOCK_WAIT_S):
                 self._lock_stuck = False
                 # A front end may have saved the file a moment ago, before our
                 # watch noticed. Writing what we last read would undo its change.
-                self._saved = self._read(self._saved)
-                if value != self.get(key):
-                    self._saved[key] = value
-                    self._write()
+                self._load()
+                wanted = {**{key: value for key, (value, _) in self._unsaved.items()}, **new}
+                saved = {**self._saved, **wanted}
+                if any(value != self._in_file(key) for key, value in wanted.items()):
+                    self._write(saved)
+                self._saved = saved
+                self._unsaved.clear()
         except (OSError, RecursionError) as error:
             if isinstance(error, LockTimeout):
                 # It may hang for good; do not wait for it again at every setting.
                 self._lock_stuck = True
-            log.warning("Could not save %s ('%s' is not saved): %s", self._path, key, error)
-            self._saved[key] = value  # what was asked for still happens now
-        # Only now that the lock is free: whoever is told may set something too.
-        self._tell_changes(before, last=key)
+            self._load()
+            for key, value in new.items():
+                log.warning("Could not save %s ('%s' is not saved yet): %s", self._path, key, error)
+                self._unsaved[key] = (value, self._in_file(key))
+
+    def _load(self) -> None:
+        """Read the file. Where it changed since a value could not be saved,
+        that change is the newer one, and ours is dropped."""
+        self._saved = self._read(self._saved)
+        for key, (_, in_file) in list(self._unsaved.items()):
+            if self._in_file(key) != in_file:
+                del self._unsaved[key]
+
+    def _in_file(self, key: str) -> Any:
+        return self._saved.get(key, self._defaults[key])
 
     def subscribe(self, callback: Callable[[str], None]) -> None:
         self._subscribers.append(callback)
@@ -109,7 +143,9 @@ class JsonSettings:
     def reload(self) -> None:
         """Read the file again (after someone edited it) and report changes."""
         before = self._values()
-        self._saved = self._read(self._saved)
+        self._load()
+        if self._unsaved:
+            self._save({})
         self._tell_changes(before)
 
     def _values(self) -> dict[str, Any]:
@@ -140,7 +176,7 @@ class JsonSettings:
         """
         self._unreadable = False
         try:
-            text = self._path.read_text()
+            text = self._path.read_text(encoding="utf-8")
         except FileNotFoundError:
             self._kept = {}
             return {}
@@ -178,10 +214,9 @@ class JsonSettings:
         self._kept = {k: v for k, v in data.items() if k not in good and k not in VOLATILE}
         return good
 
-    def _write(self) -> None:
-        """Save the settings. Only while holding the lock, right after _read()."""
+    def _write(self, values: dict[str, Any]) -> None:
+        """Save `values`. Only while holding the lock, right after _load()."""
         if self._unreadable:
-            self._warn("changes are not saved until the file is repaired")
-            return
-        changed = {k: v for k, v in self._saved.items() if v != self._defaults[k]}
+            raise OSError("changes are saved once the file is repaired")
+        changed = {k: v for k, v in values.items() if v != self._defaults[k]}
         write_file(self._path, as_text({**self._kept, **changed}))

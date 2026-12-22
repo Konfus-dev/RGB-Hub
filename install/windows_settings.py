@@ -2,7 +2,8 @@
 """Copy RGB-Hub's settings from Ubuntu to Windows, once (install-windows.sh runs this).
 
     python3 windows_settings.py dump --settings ~/.config/rgbhub/settings.json > values.json
-        (as the owner) the settings Ubuntu has, as JSON
+        (as the owner) the settings Ubuntu has, as JSON; read from dconf if an
+        older version kept them there and there is no such file yet
     python3 windows_settings.py seed --values values.json --windows-mount /mnt/windows
             --user jercl --ubuntu-config ~/.config/rgbhub
         writes C:\\Users\\<user>\\AppData\\Roaming\\rgbhub\\settings.json, only if it
@@ -34,8 +35,16 @@ BAD_NAME_CHARACTERS = '<>:"/\\|?*'
 
 
 def read_settings(path: Path) -> dict:
-    """Every copied setting in Ubuntu's settings file."""
-    values = json.loads(path.read_text(encoding="utf-8"))
+    """Every copied setting Ubuntu has. ValueError or OSError if that cannot
+    be told, MigrationError if dconf cannot be read."""
+    if path.exists():
+        values = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(values, dict):
+            raise ValueError("not a { ... } object")
+    else:
+        from rgbhub.platforms.gnome import gnome_migrate  # needs GNOME's libraries
+
+        values = gnome_migrate.old_settings(gnome_migrate.dconf_dump)
     return {key: values[key] for key in DEFAULTS if key in values and key not in NOT_COPIED}
 
 
@@ -140,7 +149,12 @@ def main(argv=None) -> int:
     put.add_argument("--ubuntu-config", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "dump":
-        json.dump(read_settings(args.settings), sys.stdout)
+        try:
+            values = read_settings(args.settings)
+        except Exception as error:  # whatever it is: never take it for "no settings"
+            print(f"    {args.settings} or dconf cannot be read: {error}", file=sys.stderr)
+            return 1
+        json.dump(values, sys.stdout)
         return 0
     values = json.loads(args.values.read_text())
     home = args.windows_mount / "Users" / args.user

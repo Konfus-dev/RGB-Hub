@@ -172,6 +172,52 @@ def test_settings_never_overwritten(tmp_path):
     assert (roaming / "pictures" / "cat.png").read_bytes() == b"windows cat"
 
 
+@pytest.fixture
+def no_settings_file(tmp_path, monkeypatch):
+    """`dump` for a missing settings.json, with this dconf output instead."""
+    from rgbhub.platforms.gnome import gnome_migrate
+
+    def dump(answer):
+        def dconf_dump(path):
+            if isinstance(answer, Exception):
+                raise answer
+            return answer if path == gnome_migrate.NEW_PATH else ""
+
+        monkeypatch.setattr(gnome_migrate, "dconf_dump", dconf_dump)
+        status = ws.main(["dump", "--settings", str(tmp_path / "rgbhub" / "settings.json")])
+        assert not (tmp_path / "rgbhub").exists()  # only read
+        return status
+
+    return dump
+
+
+def test_settings_still_in_dconf_are_read_from_there(no_settings_file, capsys):
+    assert no_settings_file("[/]\nlcd-brightness=90\nfocused-app='x'\n") == 0
+    assert json.loads(capsys.readouterr().out) == {"lcd-brightness": 90}
+
+
+def test_no_settings_anywhere_still_lets_the_lcd_folder_be_copied(no_settings_file, capsys):
+    assert no_settings_file("") == 0
+    assert json.loads(capsys.readouterr().out) == {}
+
+
+def test_settings_that_cannot_be_read_are_not_taken_for_defaults(
+    no_settings_file, tmp_path, capsys
+):
+    from rgbhub.platforms.gnome.gnome_migrate import MigrationError
+
+    assert no_settings_file(MigrationError("no answer")) == 1
+    out, err = capsys.readouterr()
+    assert out == "" and "no answer" in err
+    broken = tmp_path / "settings.json"
+    broken.write_text("{ a typo")
+    assert ws.main(["dump", "--settings", str(broken)]) == 1
+    out, err = capsys.readouterr()
+    assert out == "" and "settings.json" in err
+    text = (INSTALL / "install-windows.sh").read_text()
+    assert "NOT copied" in text and "if [[ -n $values ]]; then" in text
+
+
 def test_settings_read_from_ubuntus_settings_file(tmp_path, capsys):
     path = tmp_path / "settings.json"
     path.write_text(json.dumps({"lcd-brightness": 90, "default-action": "save", "_note": 1}))

@@ -255,11 +255,12 @@ print(" ".join(f"{a:02x}" for a in find_sticks()))
 
 # Your Ubuntu settings.
 values=
-if as_owner python3 -I "$snap/install/windows_settings.py" dump \
+if as_owner env XDG_RUNTIME_DIR="/run/user/$owner_uid" python3 -I "$snap/install/windows_settings.py" dump \
     --settings "$owner_home/.config/rgbhub/settings.json" >"$tmp/values.json"; then
     values="$tmp/values.json"
 else
-    echo "    NOTE: could not read the Ubuntu settings; Windows starts with the defaults."
+    echo "    NOTE: the Ubuntu settings, pictures and LCD folder are NOT copied, because the"
+    echo "          settings could not be read (see above). Run this again once they can be."
 fi
 
 # Never move Windows backwards: if it runs a commit this main does not contain

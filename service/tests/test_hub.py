@@ -439,5 +439,5 @@ def test_gnome_waits_for_its_extension():
     assert 30 <= gnome.FOCUS_REPORT_WAIT_S <= 600
     assert f"gnome-extensions enable {gnome.EXTENSION_UUID}" in gnome.FOCUS_REPORT_HINT
     source = __import__("inspect").getsource(gnome.main)
-    assert "focus_report_wait_s=FOCUS_REPORT_WAIT_S" in source
+    assert "FOCUS_REPORT_WAIT_S" in source  # when: test_gnome_migrate.py
     assert "focus_report_hint=FOCUS_REPORT_HINT" in source

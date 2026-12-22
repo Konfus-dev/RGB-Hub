@@ -338,16 +338,22 @@ a request) and Konfusion, for its page. Both hold a lock on
 `settings.json.lock` while they read, change and replace the file
 (`core/filelock.py`; Konfusion has the same code), so neither undoes the
 other's change, and both keep entries they do not know. If another program
-holds the lock for more than 2 seconds the hub logs that, uses the new value,
-and does not save it; it waits that long only once until the lock is free
-again.
+holds the lock for more than 2 seconds, or the file cannot be written, the
+hub logs that, uses the new value, and saves it later (on GNOME it tries every
+5 seconds; elsewhere at the next change or re-read). If the file's own value
+of that setting has changed by then, that one is newer and wins.
 
 On GNOME the settings used to be in GSettings (dconf). At a start without
 `settings.json`, `platforms/gnome/gnome_migrate.py` reads them with
 `dconf dump` and writes the file, once: every value that GNOME would have
 accepted, and none of `status`, `focused-app` and `default-action`. dconf is
 only read, so going back to an older version finds the settings as they were.
-If dconf or the settings folder fails, the hub logs why and does not start.
+A fingerprint of what was taken over is kept in the file (`_from-dconf`). If
+dconf no longer matches it at a later start, the owner changed something in an
+older version: that is taken over again if the settings in the file still match
+the fingerprint, else the file is kept. A file without a fingerprint is never
+touched, and with a file there, a dconf that cannot be read stops nothing.
+If dconf or the settings folder fails at the first taking over, the hub logs why and does not start.
 Running on the defaults would be worse: the first setting saved would create
 the file, and the old settings would never be looked at again. systemd (or
 Konfusion) starts it again; during an update, the updater goes back to the

@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The RGB Hub settings page. It mirrors the GNOME settings window
-// (frontends/gnome-shell/rgbhub@konfus-dev.github.io/prefs.js): the same
-// tabs, rows and wording. Like that window, it only reads and writes
-// settings; the hub does the work and reports back through "status".
+// The RGB Hub settings page. It only reads and writes settings; the hub does the work and reports back through "status".
 //
 // Tabs: Auto (every device's auto switch and the Default look), then one
 // tab per device. A device's tab is there even while it is unplugged.

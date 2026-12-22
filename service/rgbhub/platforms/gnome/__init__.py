@@ -56,6 +56,8 @@ FOCUS_REPORT_HINT = (
     f"{EXTENSION_UUID}, or run install/install-user.sh again, then log out and back in."
 )
 
+SAVE_AGAIN_MS = 5000  # how often to retry settings that could not be saved
+
 # Auto mode leaves the normal look alone while one of these apps has focus.
 # GNOME shows its extensions' settings in them (once also this project's own).
 AUTO_IGNORED_APPS = ("org.gnome.Shell.Extensions.desktop", "org.gnome.Extensions.desktop")
@@ -147,17 +149,20 @@ def main(argv: list[str] | None = None) -> int:
         ram_bus=HelperRamBus(),
         case_lights=openrgb.connect,
     )
+    focus_file = default_focus_file()
     hub = Hub(
         settings,
         build_all(platform),
         looks=looks,
         scheduler=runtime,
-        focus_report_wait_s=FOCUS_REPORT_WAIT_S,
+        # A file that is there already is a report: no need to wait for one.
+        focus_report_wait_s=None if focus_file.exists() else FOCUS_REPORT_WAIT_S,
         focus_report_hint=FOCUS_REPORT_HINT,
     )
     detach_status = status_file.attach(settings, default_status_file())
-    stop_following = focus.watch(runtime, settings, default_focus_file())
+    stop_following = focus.watch(runtime, settings, focus_file)
     stop_watching = runtime.watch_file(str(settings_file), settings.reload)
+    runtime.every(SAVE_AGAIN_MS, lambda: hub.repeat(settings.save_pending))
     hub.start()
 
     theme.on_change(hub.look_again)
@@ -171,4 +176,5 @@ def main(argv: list[str] | None = None) -> int:
     stop_watching()
     hub.stop()  # leaves the Default look on every device
     detach_status()
+    settings.save_pending()
     return 0
