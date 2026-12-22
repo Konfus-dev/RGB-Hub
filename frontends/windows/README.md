@@ -9,36 +9,45 @@ yourself (Windows asks once for administrator rights), or let
 OS-Configs-And-Tools' `rgbhub` step do it. Details are in the
 [main README](../../README.md#windows).
 
-## What you see
+## Using it
 
-It starts by itself at every sign-in and lives in the tray (the icons by the
-clock; it may be under the up-arrow). The menu:
+It starts by itself at every sign-in and has no icon or window of its own.
+Its settings are in `%APPDATA%\rgbhub\settings.json`, which
+[Konfusion](https://github.com/Konfus-dev/OS-Configs-And-Tools)'s page changes
+for you and which you can edit by hand: the hub follows within a second or so
+of the file being saved. It holds only what differs from the defaults; every
+setting is listed in
+[core/settings_schema.py](../../service/rgbhub/core/settings_schema.py). For
+example:
 
-- **Settings** (also a left click on the icon) opens the settings page.
-- **Auto mode** is ticked when every device follows the app in front.
-  Click it to turn auto on or off for all of them.
-- **Approve update...** appears only while an update waits for your
-  approval (see below).
-- **Quit** shows the Default look on every device and stops RGB Hub. It
-  does not start again until you sign in again.
+```json
+{
+    "lcd-image": "C:\\Users\\me\\Pictures\\cat.jpg",
+    "auto-devices": {"OMEN-PC": true, "IQUNIX-KEYBOARD": true}
+}
+```
 
-### The settings page
+(In this file every `\` in a path is written twice.) With a mistake in it the
+hub keeps the settings it had, says so in `hub.log`, and does not write to the
+file until it is repaired.
 
-A small window (Microsoft Edge in app mode; the default browser if Edge is
-not found) with an Auto tab and a tab per device, like the one on the
-Ubuntu desktop. The page is served only to this PC, and its address carries
-a secret, so other programs and other people on the network cannot use it.
+Whenever RGB Hub stops (sign-out, shutdown, an update) every device is put
+back to the Default look.
 
-- **Auto** has one switch for all devices, a switch per device, and which
-  app the lights are following now.
-- **A device's tab** has lights on or off, brightness, effect, speed, the
-  dimmest and brightest of a breathing effect, a colour for each light, and
-  for the OMEN-PC the LCD: pick a picture (it is copied to
-  `%APPDATA%\rgbhub\pictures\`), how it fits, its brightness, and recent
-  pictures.
-- **Save as Default / Load Default** keep a look to come back to. Whenever
-  RGB Hub stops (Quit, sign-out, shutdown) every device is put back to the
-  Default.
+**Coming from a version with the icon by the clock:** your settings are kept.
+A settings window that was open during the update only says that RGB Hub is
+not running; close it.
+
+### Stopping it
+
+In PowerShell; it starts again at the next sign-in:
+
+```powershell
+$hub = (Get-Content "$env:LOCALAPPDATA\rgbhub\runtime.json" | ConvertFrom-Json).pid
+taskkill /PID $hub
+```
+
+To start it again before that: `schtasks /Run /TN RGB-Hub`.
 
 ### Auto mode
 
@@ -48,8 +57,8 @@ read from the program file, or from the logos of a Store app. With nothing
 in front, the LCD shows what is in `%APPDATA%\rgbhub\lcd\` if anything is
 there (one picture, an animated file, or JPEG frames; see the main README),
 otherwise your current wallpaper, otherwise a Windows logo. RGB Hub only
-reads the wallpaper; use Windows' own Slideshow setting to change it. Its own
-windows and the tray menu do not count as an app.
+reads the wallpaper; use Windows' own Slideshow setting to change it. The
+settings page does not count as an app.
 
 The LCD and lights go dark when the PC sleeps and come back when it wakes.
 
@@ -58,7 +67,8 @@ The LCD and lights go dark when the PC sleeps and come back when it wakes.
 | What | Where |
 |---|---|
 | Your settings and the LCD folder | `%APPDATA%\rgbhub\` |
-| Logs: the hub (`hub.log`), the updater (`updater.log`), setup (`setup.log`), the RAM helper (`ram-helper.log`) | `%LOCALAPPDATA%\rgbhub\` |
+| Logs: the hub (`hub.log`), the launcher (`launcher.log`), the updater (`updater.log`), setup (`setup.log`), the RAM helper (`ram-helper.log`) | `%LOCALAPPDATA%\rgbhub\` |
+| What the hub sees now (`{}`: not running) | `%LOCALAPPDATA%\rgbhub\status.json` |
 | The program (one folder per version) | `%LOCALAPPDATA%\Programs\RGB-Hub\versions\` |
 | The RAM helper and setup scripts (administrators only) | `C:\Program Files\RGB-Hub\` |
 
@@ -71,14 +81,23 @@ and Ubuntu each keep their own.
 The "RGB-Hub update" task looks at `main` on GitHub at sign-in and then every
 hour. A newer version is installed beside the old one, checked, and then the
 hub restarts (the devices show the Default look for a moment). If the new
-version does not start, the old one comes back and a notification tells you.
+version does not start, the old one comes back. `updater.log` says so,
+and with Konfusion a notification too.
 Your settings are never changed.
 
 The RAM helper and the setup scripts run with full rights, so they are never
-updated silently. If a new version changes them, everything else is updated
-and **Approve update...** appears in the tray menu. Choosing it asks for
-administrator rights once (UAC), checks those files against GitHub's own
-copy, and installs them. Until you approve, the old helper keeps working.
+updated silently. If a new version changes them, everything else is updated,
+and what is left is noted in `%LOCALAPPDATA%\rgbhub\pending-privileged.json`.
+**Nothing on the screen tells you**; `updater.log` and, at each start,
+`hub.log` have the exact command. Run it in a PowerShell window opened with
+"Run as administrator":
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "C:\Program Files\RGB-Hub\install\windows\approve-privileged.ps1" -From "C:\Users\<you>\AppData\Local\Programs\RGB-Hub\versions\<commit>"
+```
+
+It checks those files against GitHub's own copy and installs them. Until
+then the old helper keeps working.
 
 ## Uninstall
 

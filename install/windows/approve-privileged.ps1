@@ -3,14 +3,16 @@
 RGB-Hub: install the admin parts of an update the owner approved.
 
 The updater runs with the owner's normal rights. When a new version changes
-the RAM helper or the setup scripts, it installs everything else and the hub's
-tray menu offers "Approve update...", which runs this script (the installed
-copy in C:\Program Files\RGB-Hub, never one from a version) with admin rights:
+the RAM helper or the setup scripts, it installs everything else and notes the
+rest in %LOCALAPPDATA%\rgbhub\pending-privileged.json. To approve it, run this
+script (the installed copy in C:\Program Files\RGB-Hub, never one from a
+version) in a PowerShell window opened with "Run as administrator"; the logs
+updater.log and hub.log in that folder have the exact command:
 
     approve-privileged.ps1 -From C:\Users\<user>\AppData\Local\Programs\RGB-Hub\versions\<commit>
 
 It hands the version to finish-setup.ps1 -HelperOnly, and once that worked it
-removes %LOCALAPPDATA%\rgbhub\pending-privileged.json, so the menu item goes away.
+removes pending-privileged.json.
 
 Written for Windows PowerShell 5.1 (part of Windows 11); ASCII only.
 #>

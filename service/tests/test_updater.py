@@ -14,6 +14,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from test_windows_install import FakeRun, layout, make_version, write_runtime
 
 from rgbhub.updater import UpdateError
 from rgbhub.updater import __main__ as updater_main
@@ -651,3 +652,62 @@ def test_log_option_writes_the_updaters_lines_to_a_file(monkeypatch, tmp_path):
             updater_main.log.removeHandler(handler)
             handler.close()
     assert "rgbhub-updater: update check: up-to-date" in log_file.read_text()
+
+
+# ---- Windows: without the hub's web interface ------------------------------
+
+
+def test_updater_restart_ends_pid_then_runs_task(tmp_path):
+    run = FakeRun()
+    alive = {100: 3}  # still stopping for three checks after it was asked
+
+    def pid_alive(pid):
+        alive[pid] -= 1
+        return alive[pid] >= 0
+
+    sleeps = []
+    lay = layout(tmp_path, run=run, pid_alive=pid_alive, sleep=sleeps.append)
+    write_runtime(lay.data, pid=100)
+    lay.restart_hub()
+    ask, end, start = run.calls
+    assert "taskkill" in ask[0].lower() and ask[1:] == ["/PID", "100"]
+    assert end == ["schtasks", "/End", "/TN", "RGB-Hub"]  # the launcher, had it stayed
+    assert start == ["schtasks", "/Run", "/TN", "RGB-Hub"]
+    assert sleeps  # it waited for the process to end
+
+
+def test_updater_notify_logs_without_hub(tmp_path, caplog):
+    lay = layout(tmp_path)
+    with caplog.at_level("INFO", logger="rgbhub.updater"):
+        lay.notify("hello there")
+    assert "hello there" in caplog.text
+
+
+def test_updater_notify_reaches_konfusion_too(tmp_path, caplog):
+    lay = layout(tmp_path)
+    folder = lay.data.parent / "Konfusion-app" / "versions" / "v2" / "hub"
+    folder.mkdir(parents=True)
+    (lay.data.parent / "Konfusion-app" / "current.json").write_text('{"current": "v2"}')
+    (folder / "konfusion_client.py").write_text(
+        "from pathlib import Path\n"
+        "def notify(title, body='', tool=None):\n"
+        "    Path(__file__).with_name('said').write_text(f'{tool}|{title}|{body}')\n"
+    )
+    with caplog.at_level("INFO", logger="rgbhub.updater"):
+        lay.notify("hello there")
+    assert (folder / "said").read_text() == "rgbhub|RGB Hub|hello there"
+    assert "hello there" in caplog.text
+
+
+def test_updater_privileged_written_to_pending_file(tmp_path, caplog):
+    run = FakeRun()
+    lay = layout(tmp_path, run=run)
+    write_runtime(lay.data)  # a running hub makes no difference
+    new = make_version(lay.root, NEW)
+    with caplog.at_level("WARNING", logger="rgbhub.updater"):
+        lay.request_privileged(new, ["helper/rgbhub_ram_helper.py"])
+    pending = json.loads((lay.data / "pending-privileged.json").read_text())
+    assert pending == {"version": NEW, "changes": ["helper/rgbhub_ram_helper.py"]}
+    assert run.calls == []  # never asks for admin rights itself
+    script = lay.program_files / "install" / "windows" / "approve-privileged.ps1"
+    assert f'-File "{script}" -From "{new}"' in caplog.text

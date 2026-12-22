@@ -8,10 +8,9 @@ folder is where icons.py finds the package's manifest and logos).
 
 Nothing in front that can be read (the desktop, the lock screen, an app
 running as administrator, which a normal program may not look into) reads as
-"" (nothing focused: the idle look). RGB-Hub's own windows (the tray menu, the
-settings page in Edge's app window, whose title starts with "RGB-Hub" or
-"RGB Hub") leave
-the previous value, so opening the settings does not change the lights.
+"" (nothing focused: the idle look). A window of RGB-Hub's own, or one
+whose title starts with "RGB-Hub" or "RGB Hub" (the settings page), leaves the
+previous value, so opening the settings does not change the lights.
 
 All Win32 calls are made when asked, never at import, so this module imports
 on Linux (for the tests).

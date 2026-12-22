@@ -42,10 +42,9 @@ own risk.
 - **Smooth and light:** colours glide and the LCD crossfades when something
   changes, everything goes dark when the PC sleeps, and the service does
   almost nothing while the lights are steady.
-- **One place:** on Ubuntu, RGB Hub's page in
+- **One place:** RGB Hub's page in
   [Konfusion](https://github.com/Konfus-dev/OS-Configs-And-Tools), or a short
-  settings file. On Windows an icon in the tray opens a settings window with
-  an Auto tab and a tab per device.
+  settings file.
 - **Stays up to date:** each installed copy follows `main` on GitHub by
   itself, only forwards, and goes back to the old version if the new one
   does not start.
@@ -249,8 +248,8 @@ administrator rights (UAC)**. After you accept, setup finishes by itself:
 
 Settings start as the defaults (an existing `%APPDATA%\rgbhub\settings.json`
 is kept). Run it again when RGB-Hub is installed and it only says so; add
-`-Repair` to install everything again (quit RGB-Hub from its tray icon
-first). If you said No to the administrator prompt, run it again to finish.
+`-Repair` to install everything again
+([stop RGB-Hub](frontends/windows/README.md#stopping-it) first). If you said No to the administrator prompt, run it again to finish.
 Inside a virtual machine it does nothing.
 
 ### From Ubuntu (old way)

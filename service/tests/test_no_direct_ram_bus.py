@@ -45,11 +45,11 @@ FORBIDDEN = [
 ]
 
 # ctypes reaches any C function, so it is allowed only where Windows' own desktop
-# functions are called (the focused window, icons, wallpaper, session, tray), and
+# functions are called (the focused window, icons, wallpaper, session), and
 # only into the DLLs in WINDOWS_DLLS below (none of which reaches a bus).
 CTYPES_FILES = {
     f"service/rgbhub/platforms/windows/{name}.py"
-    for name in ("focus", "icons", "wallpaper", "session", "tray", "__init__")
+    for name in ("focus", "icons", "wallpaper", "session", "__init__")
 }
 WINDOWS_DLLS = {
     "user32", "kernel32", "shell32", "gdi32", "ole32", "combase", "dwmapi", "advapi32",
@@ -397,18 +397,12 @@ def test_python_starts_only_the_listed_programs():
 def test_the_windows_platform_starts_only_its_own_programs():
     text = dict(FILES)["service/rgbhub/platforms/windows/__init__.py"]
     assert re.findall(r"\bsubprocess\.(?:run|Popen|call|check_\w+|getoutput)\b", text) == [
-        "subprocess.Popen",  # approve_update's default
         "subprocess.run",  # in_virtual_machine
-        "subprocess.run",  # _owner_only
-        "subprocess.Popen",  # open_settings_window's default
     ]
     assert '"$c = Get-CimInstance Win32_ComputerSystem; $c.Manufacturer; $c.Model"' in text
-    assert '["icacls", str(path), "/inheritance:r", "/grant:r", f"{account}:F"]' in text
-    assert 'popen([edge, f"--app={url}", f"--window-size={EDGE_WINDOW_SIZE}"])' in text
-    assert '["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command]' in text
-    assert '"Start-Process powershell.exe -Verb RunAs -ArgumentList' in text
     launcher = dict(FILES)["service/rgbhub/platforms/windows/launcher.py"]
     assert re.findall(r"\bsubprocess\.(?:run|Popen|call|check_\w+|getoutput)\b", launcher) == [
+        "subprocess.Popen",  # run_child for --once: the same command
         "subprocess.run",
         "subprocess.run",
     ]

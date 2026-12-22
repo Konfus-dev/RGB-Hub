@@ -1,11 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The Windows platform's main, session events, tray and launcher (the parts that run on Linux)."""
+"""The Windows platform's main, session events and launcher (the parts that run on Linux)."""
 
+import contextlib
+import importlib.util
 import json
 import logging
+import os
+import shutil
+import socket
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -16,7 +22,7 @@ from rgbhub.core.interfaces import FakeHidBus, FakeRamBus, ManualRuntime
 from rgbhub.core.json_store import JsonSettings
 from rgbhub.core.thread_runtime import ThreadRuntime
 from rgbhub.platforms import windows
-from rgbhub.platforms.windows import launcher, session, tray
+from rgbhub.platforms.windows import launcher, session
 
 SERVICE = Path(__file__).resolve().parents[1]
 REPO = SERVICE.parent
@@ -36,7 +42,7 @@ def test_detect_linux_unchanged(monkeypatch):
 
 
 def test_self_check_windows():
-    """Imports every Windows module on Linux: no Win32 calls, no pystray, at import."""
+    """Imports every Windows module on Linux: no Win32 calls at import."""
     result = subprocess.run(
         [sys.executable, "-m", "rgbhub", "--self-check", "--platform", "windows"],
         cwd=SERVICE,
@@ -46,18 +52,6 @@ def test_self_check_windows():
     )
     assert result.returncode == 0, result.stderr
     assert "ok" in result.stdout
-
-
-def test_windows_modules_import_without_pystray():
-    code = (
-        "import sys; sys.modules['pystray'] = None; sys.modules['hid'] = None;"
-        "import rgbhub.platforms.windows, rgbhub.platforms.windows.session,"
-        " rgbhub.platforms.windows.tray, rgbhub.platforms.windows.launcher"
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", code], cwd=SERVICE, capture_output=True, text=True, timeout=60
-    )
-    assert result.returncode == 0, result.stderr
 
 
 # --- launcher --------------------------------------------------------------------------
@@ -244,6 +238,52 @@ def test_launcher_self_check_takes_the_version_folder_and_passes_its_exit_code(t
     assert launcher.main(argv, spawn=pytest.fail) == 1
 
 
+@pytest.mark.parametrize("exit_code", [0, 75, 3, -15, 0xC0000005])
+def test_launcher_once_passes_exit_code(tmp_path, exit_code):
+    root = make_root(tmp_path, "aaa", current="aaa")
+    commands = []
+
+    def spawn(command):
+        commands.append(command)
+        return exit_code
+
+    assert launcher.main(["--root", str(root), "--once"], spawn=spawn) == exit_code
+    (command,) = commands  # once, whatever the code
+    assert str(root / "versions" / "aaa" / "service") in command
+    assert command[-2:] == ["--platform", "windows"]
+
+
+def test_launcher_once_without_a_version_fails(tmp_path):
+    root = make_root(tmp_path, "aaa")  # no current.txt
+    assert launcher.main(["--root", str(root), "--once"], spawn=pytest.fail) == 1
+
+
+def test_launcher_large_exit_codes_survive_sys_exit():
+    """Windows' codes are unsigned 32-bit numbers; sys.exit takes signed ones
+    there and would turn a crash's 0xC0000005 into another code."""
+    assert launcher.for_sys_exit(0xC0000005) == 0xC0000005 - 2**32
+    assert [launcher.for_sys_exit(n) for n in (0, 3, 75, -15)] == [0, 3, 75, -15]
+
+
+def test_launcher_loop_mode_unchanged(tmp_path):
+    root = make_root(tmp_path, "aaa", current="aaa")
+
+    def run(module):
+        codes, commands, sleeps = iter([75, 1, 3, 75, 0]), [], []
+
+        def spawn(command):
+            commands.append(command)
+            return next(codes)
+
+        assert module.supervise(root, spawn, python="py", sleep=sleeps.append) == 0
+        return commands, sleeps
+
+    assert run(launcher) == run(load_old_launcher())
+
+    codes = iter([0])
+    assert launcher.main(["--root", str(root)], spawn=lambda command: next(codes)) == 0
+
+
 def test_launcher_pythonw_beside_python(tmp_path):
     (tmp_path / "python.exe").write_text("")
     (tmp_path / "pythonw.exe").write_text("")
@@ -393,139 +433,6 @@ def test_session_start_off_windows_is_harmless():
     watcher.stop()
 
 
-# --- tray -------------------------------------------------------------------------------
-
-
-def make_tray(approve=None):
-    state = {"auto": False, "calls": []}
-    t = tray.Tray(
-        open_settings=lambda: state["calls"].append("settings"),
-        set_auto_all=lambda on: state.update(auto=on),
-        auto_all=lambda: state["auto"],
-        quit=lambda: state["calls"].append("quit"),
-        approve_update=approve,
-    )
-    return t, state
-
-
-def entry(t, text):
-    return next(e for e in t.entries() if e.text == text)
-
-
-def test_tray_menu():
-    t, state = make_tray()
-    assert [e.text for e in t.entries()] == ["Settings", "Auto mode", "Approve update…", "Quit"]
-    assert entry(t, "Settings").default  # a left click opens the settings
-    assert not entry(t, "Approve update…").visible()
-    assert entry(t, "Auto mode").checked() is False
-    entry(t, "Auto mode").action()
-    assert state["auto"] is True and entry(t, "Auto mode").checked() is True
-    entry(t, "Settings").action()
-    entry(t, "Quit").action()
-    assert state["calls"] == ["settings", "quit"]
-
-
-def test_tray_approve_update_shown_when_offered():
-    approved = []
-    t, _state = make_tray(approve=lambda: approved.append(1))
-    assert entry(t, "Approve update…").visible()
-    entry(t, "Approve update…").action()
-    assert approved == [1]
-    t.offer_update(None)
-    assert not entry(t, "Approve update…").visible()
-
-
-def test_tray_action_errors_are_logged_not_raised(caplog):
-    t = tray.Tray(lambda: 1 / 0, lambda on: None, lambda: False, lambda: None)
-    with caplog.at_level(logging.ERROR):
-        entry(t, "Settings").action()
-    assert "Settings" in caplog.text
-
-
-def test_tray_icon_is_drawn():
-    image = tray.draw_icon(64)
-    assert isinstance(image, Image.Image)
-    assert image.size == (64, 64) and image.mode == "RGBA"
-    assert len(image.getcolors(maxcolors=64 * 64)) > 3  # not a blank square
-
-
-def test_tray_lets_windows_sign_out():
-    class FakeIcon:
-        _message_handlers = {0x0401: lambda wparam, lparam: 0}
-
-    icon = FakeIcon()
-    tray.allow_sign_out(icon)
-    assert icon._message_handlers[tray.WM_QUERYENDSESSION](0, 0) == 1
-    assert 0x0401 in icon._message_handlers  # pystray's own are kept
-
-
-class FakePystray:
-    """Just enough of pystray for Tray.start() and stop()."""
-
-    def __init__(self, ready=True):
-        self.ready = ready
-        self.icons = []
-        self.notes = []
-        outer = self
-
-        class Icon:
-            def __init__(self, name, image, title, menu):
-                self._message_handlers = {}
-                self.menu, self.visible, self.stopped = menu, False, False
-                outer.icons.append(self)
-
-            def run_detached(self, setup):
-                if outer.ready:
-                    setup(self)
-
-            def update_menu(self):
-                pass
-
-            def notify(self, message, title=None):
-                outer.notes.append((message, title))
-
-            def stop(self):
-                self.stopped = True
-
-        self.Icon = Icon
-        self.Menu = lambda *items: list(items)
-        self.MenuItem = lambda text, action, **options: (text, action, options)
-
-
-def test_tray_start_shows_an_icon_that_lets_windows_sign_out(monkeypatch):
-    fake = FakePystray()
-    monkeypatch.setitem(sys.modules, "pystray", fake)
-    t, _state = make_tray()
-    t.start()
-    (icon,) = fake.icons
-    assert icon.visible
-    assert icon._message_handlers[tray.WM_QUERYENDSESSION](0, 0) == 1
-    assert [text for text, _action, _options in icon.menu] == [
-        "Settings",
-        "Auto mode",
-        "Approve update…",
-        "Quit",
-    ]
-    t.stop()
-    assert icon.stopped
-
-
-def test_tray_stop_waits_a_while_for_a_starting_icon(monkeypatch):
-    fake = FakePystray(ready=False)  # pystray's loop never got going
-    monkeypatch.setitem(sys.modules, "pystray", fake)
-    monkeypatch.setattr(tray, "READY_WAIT_S", 0.05)
-    t, _state = make_tray()
-    t.start()
-    t.stop()  # returns after the wait, and still asks the icon to stop
-    assert fake.icons[0].stopped
-
-
-def test_tray_without_start_is_harmless():
-    t, _state = make_tray()
-    t.refresh()
-    t.stop()
-
-
 # --- platform main: places, settings, runtime file ------------------------------------------
 
 
@@ -535,39 +442,10 @@ def test_places_from_environment(tmp_path):
     )
     assert places.settings_file == tmp_path / "Roaming" / "rgbhub" / "settings.json"
     assert places.lcd_folder == tmp_path / "Roaming" / "rgbhub" / "lcd"
-    assert places.pictures == tmp_path / "Roaming" / "rgbhub" / "pictures"
     assert places.data == tmp_path / "Local" / "rgbhub"
     assert places.runtime_file == tmp_path / "Local" / "rgbhub" / "runtime.json"
+    assert places.status_file == tmp_path / "Local" / "rgbhub" / "status.json"
     assert places.log_file == tmp_path / "Local" / "rgbhub" / "hub.log"
-
-
-def test_page_dir_is_next_to_the_installed_service():
-    # <version>\service\rgbhub\... and <version>\frontends\web\ (here: the repo)
-    assert windows.page_dir() == REPO / "frontends" / "web"
-    assert (windows.page_dir() / "index.html").is_file()
-
-
-def test_runtime_file(tmp_path):
-    path = tmp_path / "Local" / "rgbhub" / "runtime.json"
-    windows.write_runtime_file(path, pid=42, port=5000, token="secret", now=lambda: 12.5)
-    assert json.loads(path.read_text()) == {
-        "pid": 42,
-        "port": 5000,
-        "token": "secret",
-        "started": 12.5,
-    }
-    assert path.stat().st_mode & 0o077 == 0  # the owner's alone
-    assert list(path.parent.iterdir()) == [path]  # no temporary file left
-
-
-def test_auto_all_and_set_auto_all(tmp_path):
-    settings = JsonSettings(tmp_path / "settings.json")
-    assert windows.auto_all(settings) is False
-    windows.set_auto_all(settings, True)
-    assert settings.get("auto-devices") == {"OMEN-PC": True, "IQUNIX-KEYBOARD": True}
-    assert windows.auto_all(settings) is True
-    settings.set("auto-devices", {"OMEN-PC": True, "IQUNIX-KEYBOARD": False})
-    assert windows.auto_all(settings) is False
 
 
 def test_idle_picture_prefers_lcd_folder_then_wallpaper_then_logo(tmp_path):
@@ -604,7 +482,7 @@ def test_wallpaper_watch_calls_on_change_only_when_it_changes():
     assert changes == [1, 1]
 
 
-# --- VM guard, settings window ---------------------------------------------------------
+# --- VM guard ---------------------------------------------------------------------------
 
 
 class FakeRun:
@@ -646,8 +524,6 @@ def test_in_virtual_machine_off_windows_asks_nothing(monkeypatch):
 
 
 def test_main_does_nothing_in_a_virtual_machine(monkeypatch, tmp_path):
-    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
     monkeypatch.setattr(windows, "in_virtual_machine", lambda: True)
     monkeypatch.setattr(windows, "run", lambda *a, **k: pytest.fail("started in a VM"))
     root = logging.getLogger()
@@ -662,72 +538,7 @@ def test_main_does_nothing_in_a_virtual_machine(monkeypatch, tmp_path):
     assert "virtual machine" in (tmp_path / "Local" / "rgbhub" / "hub.log").read_text()
 
 
-def test_open_settings_window_uses_edge_app_mode(tmp_path):
-    opened = []
-    windows.open_settings_window(
-        "http://127.0.0.1:1/?t=x",
-        find=lambda: "C:/Edge/msedge.exe",
-        popen=opened.append,
-        browser=lambda url: pytest.fail("used the browser"),
-    )
-    assert opened == [
-        ["C:/Edge/msedge.exe", "--app=http://127.0.0.1:1/?t=x", "--window-size=900,760"]
-    ]
-
-
-def test_open_settings_window_falls_back_to_the_browser():
-    shown = []
-    windows.open_settings_window("http://x/", find=lambda: None, browser=shown.append)
-    assert shown == ["http://x/"]
-
-    def broken(command):
-        raise OSError("gone")
-
-    windows.open_settings_window(
-        "http://y/", find=lambda: "edge", popen=broken, browser=shown.append
-    )
-    assert shown == ["http://x/", "http://y/"]
-
-
-def test_find_edge(tmp_path):
-    edge = tmp_path / "x86" / "Microsoft" / "Edge" / "Application" / "msedge.exe"
-    edge.parent.mkdir(parents=True)
-    edge.write_text("")
-    environ = {"ProgramFiles(x86)": str(tmp_path / "x86")}
-    assert windows.find_edge(which=lambda name: None, environ=environ) == str(edge)
-    assert windows.find_edge(which=lambda name: "/bin/msedge", environ=environ) == "/bin/msedge"
-    assert windows.find_edge(which=lambda name: None, environ={}) is None
-
-
 # --- the whole platform on fakes ----------------------------------------------------------
-
-
-class FakeTray:
-    instances = []
-
-    def __init__(self, open_settings, set_auto_all, auto_all, quit, approve_update=None):
-        self.open_settings, self.set_auto_all = open_settings, set_auto_all
-        self.auto_all, self.quit = auto_all, quit
-        self.approve_update = approve_update
-        self.refreshes = 0
-        self.stopped = False
-        self.messages = []
-        FakeTray.instances.append(self)
-
-    def offer_update(self, approve_update):
-        self.approve_update = approve_update
-
-    def notify(self, text):
-        self.messages.append(text)
-
-    def start(self):
-        pass
-
-    def refresh(self):
-        self.refreshes += 1
-
-    def stop(self):
-        self.stopped = True
 
 
 class FakeSession:
@@ -768,40 +579,49 @@ class RecordingDevice:
         return lambda *args: self.calls.append(name)
 
 
-def run_platform(tmp_path, monkeypatch, act, **extra):
-    """Run windows.run() on fakes; `act(tray, session, places)` runs on another thread.
-    Returns (exit code, places, opened URLs, the recording device)."""
-    FakeTray.instances.clear()
+def places_in(tmp_path):
+    return windows.Places.from_environ(
+        {"APPDATA": str(tmp_path / "Roaming"), "LOCALAPPDATA": str(tmp_path / "Local")}
+    )
+
+
+def fakes():
+    return {
+        "hid_bus": FakeHidBus({}),
+        "ram_bus": FakeRamBus([]),
+        "runtime": ThreadRuntime(poll_s=0.05),
+        "session_factory": FakeSession,
+    }
+
+
+def close_from_outside(s, _places):
+    s.runtime.call_soon(s.on_quit)  # WM_CLOSE from taskkill, via SessionWatcher
+
+
+def run_platform(tmp_path, monkeypatch, act=close_from_outside, **extra):
+    """Run windows.run() on fakes; `act(session, places)` runs on another thread.
+    Returns (exit code, places, the recording device)."""
     FakeSession.instances.clear()
     device = RecordingDevice()
     monkeypatch.setattr(windows, "build_all", lambda platform: [device])
-    places = windows.Places.from_environ(
-        {"APPDATA": str(tmp_path / "Roaming"), "LOCALAPPDATA": str(tmp_path / "Local")}
-    )
-    opened = []
-    runtime = ThreadRuntime(poll_s=0.05)
+    places = places_in(tmp_path)
 
     def drive():
         for _ in range(200):
-            if FakeTray.instances and places.runtime_file.exists():
+            if FakeSession.instances and FakeSession.instances[0].started:
                 break
             threading.Event().wait(0.02)
-        act(FakeTray.instances[0], FakeSession.instances[0], places)
+        try:
+            act(FakeSession.instances[0], places)
+        finally:  # a failed check must not leave the hub running
+            with contextlib.suppress(RuntimeError):  # it has stopped
+                close_from_outside(FakeSession.instances[0], places)
 
     driver = threading.Thread(target=drive, daemon=True)
     driver.start()
-    code = windows.run(
-        places,
-        hid_bus=FakeHidBus({}),
-        ram_bus=FakeRamBus([]),
-        runtime=runtime,
-        tray_factory=FakeTray,
-        session_factory=FakeSession,
-        open_window=opened.append,
-        **extra,
-    )
+    code = windows.run(places, **{**fakes(), **extra})
     driver.join(5)
-    return code, places, opened, device
+    return code, places, device
 
 
 def assert_stopped_once_with_default(device, places):
@@ -810,99 +630,122 @@ def assert_stopped_once_with_default(device, places):
     assert device.calls.index("show_default") < device.calls.index("stop")
     assert FakeSession.instances[0].hub_stopped.is_set()
     assert not places.runtime_file.exists()  # removed on the way out
+    assert json.loads(places.status_file.read_text()) == {}
 
 
-def test_run_quits_from_the_tray(tmp_path, monkeypatch):
+def test_run_has_no_tray_window_or_server(tmp_path, monkeypatch):
+    code = (
+        "import sys; sys.modules['pystray'] = None; sys.modules['hid'] = None;"
+        "import rgbhub.platforms.windows, rgbhub.platforms.windows.session,"
+        " rgbhub.platforms.windows.launcher;"
+        "assert not {'webbrowser', 'http.server'} & set(sys.modules)"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], cwd=SERVICE, capture_output=True, text=True, timeout=60
+    )
+    assert done.returncode == 0, done.stderr
+
+    def no_server(*_args, **_kw):
+        raise AssertionError("a port was opened")
+
+    monkeypatch.setattr(socket.socket, "bind", no_server)
+    monkeypatch.setattr(subprocess, "Popen", no_server)
+    code, places, device = run_platform(tmp_path, monkeypatch)
+    assert code == 0
+    assert FakeSession.instances[0].stopped
+    assert_stopped_once_with_default(device, places)
+
+
+def old_updater_accepts(info) -> bool:
+    """The check in WindowsLayout._hub() up to 847df54, word for word."""
+    return (
+        isinstance(info, dict)
+        and type(info.get("pid")) is int
+        and type(info.get("port")) is int
+        and isinstance(info.get("token"), str)
+        and type(info.get("started")) in (int, float)
+    )
+
+
+def test_runtime_file_has_pid_and_started_only(tmp_path):
+    """Only those two mean anything; the other two are placeholders."""
+    path = tmp_path / "Local" / "rgbhub" / "runtime.json"
+    windows.write_runtime_file(path, pid=42, now=lambda: 12.5)
+    info = json.loads(path.read_text())
+    assert info == {"pid": 42, "started": 12.5, "port": 0, "token": ""}
+    assert list(path.parent.iterdir()) == [path]  # no temporary file left
+
+
+def test_running_hubs_runtime_file_is_accepted_by_the_old_updater(tmp_path, monkeypatch):
+    """Else it takes the new version for one that did not start, and goes back."""
     seen = {}
 
-    def act(t, s, places):
-        assert s.started
-        seen["info"] = json.loads(places.runtime_file.read_text())
-        t.open_settings()
-        t.set_auto_all(True)
-        threading.Event().wait(0.2)
-        t.quit()
+    def act(s, places):
+        seen.update(json.loads(places.runtime_file.read_text()))
+        close_from_outside(s, places)
 
-    code, places, opened, device = run_platform(tmp_path, monkeypatch, act)
-    assert code == 0
-    t, s = FakeTray.instances[0], FakeSession.instances[0]
-    assert t.stopped and s.stopped
-    assert t.refreshes >= 1  # the tick follows the setting
-    info = seen["info"]
-    assert info["pid"] > 0 and info["port"] > 0 and info["token"]
-    assert len(opened) == 1 and opened[0].startswith(f"http://127.0.0.1:{info['port']}/?t=")
-    saved = json.loads(places.settings_file.read_text())
-    assert saved["auto-devices"] == {"OMEN-PC": True, "IQUNIX-KEYBOARD": True}
-    assert_stopped_once_with_default(device, places)
+    run_platform(tmp_path, monkeypatch, act)
+    assert seen["pid"] == os.getpid()
+    assert old_updater_accepts(seen)
+    assert not old_updater_accepts({"pid": 1, "started": 1.0})
 
 
-def test_run_restarts_on_request_from_the_web_page(tmp_path, monkeypatch):
-    import http.client
+def test_status_file_attached_on_windows(tmp_path, monkeypatch):
+    seen = {}
 
-    def act(t, s, places):
-        info = json.loads(places.runtime_file.read_text())
-        connection = http.client.HTTPConnection("127.0.0.1", info["port"], timeout=5)
-        connection.request(
-            "POST",
-            "/api/restart",
-            body=b"{}",
-            headers={"X-RGBHub-Token": info["token"], "Content-Type": "application/json"},
-        )
-        assert connection.getresponse().status == 204
+    def act(s, places):
+        for _ in range(200):
+            if places.status_file.exists():
+                break
+            time.sleep(0.02)
+        seen.update(json.loads(places.status_file.read_text()))
+        close_from_outside(s, places)
 
-    code, places, _opened, device = run_platform(tmp_path, monkeypatch, act)
-    assert code == 75
-    assert_stopped_once_with_default(device, places)
+    _code, places, _device = run_platform(tmp_path, monkeypatch, act)
+    assert [d["id"] for d in seen["devices"]] == ["OMEN-PC"]
+    assert json.loads(places.status_file.read_text()) == {}
 
 
 def test_run_ends_with_the_session(tmp_path, monkeypatch):
-    def act(t, s, places):
+    """Windows ends the process as soon as the hub says it has stopped, so the
+    files must be right by then."""
+    left = {}
+
+    def act(s, places):
+        original = s.hub_stopped.set
+
+        def stopped():
+            left["runtime"] = places.runtime_file.exists()
+            left["status"] = json.loads(places.status_file.read_text())
+            original()
+
+        s.hub_stopped.set = stopped
         s.runtime.call_soon(s.on_end)  # what SessionWatcher does: on the loop
 
-    code, places, _opened, device = run_platform(tmp_path, monkeypatch, act)
+    code, places, device = run_platform(tmp_path, monkeypatch, act)
     assert code == 0
+    assert left == {"runtime": False, "status": {}}
     assert_stopped_once_with_default(device, places)
-
-
-def test_run_quits_when_closed_from_outside(tmp_path, monkeypatch):
-    def act(t, s, places):
-        s.runtime.call_soon(s.on_quit)  # WM_CLOSE from taskkill, via SessionWatcher
-
-    code, places, _opened, device = run_platform(tmp_path, monkeypatch, act)
-    assert code == 0
-    assert_stopped_once_with_default(device, places)
-
-
-def test_run_carries_on_without_a_tray_icon(tmp_path, monkeypatch):
-    def broken_start(self):
-        raise ImportError("no pystray")
-
-    monkeypatch.setattr(FakeTray, "start", broken_start)
-
-    def act(t, s, places):
-        t.quit()  # the menu is gone on Windows, but Quit still ends it here
-
-    code, _places, _opened, _device = run_platform(tmp_path, monkeypatch, act)
-    assert code == 0
-    assert not FakeTray.instances[0].stopped  # never started, so not stopped either
 
 
 def test_run_gives_way_to_a_hub_already_running(tmp_path, monkeypatch):
     monkeypatch.setattr(windows, "build_all", lambda platform: pytest.fail("built devices"))
-    places = windows.Places.from_environ(
-        {"APPDATA": str(tmp_path / "Roaming"), "LOCALAPPDATA": str(tmp_path / "Local")}
-    )
-    code = windows.run(
-        places,
-        hid_bus=FakeHidBus({}),
-        ram_bus=FakeRamBus([]),
-        runtime=ManualRuntime(),
-        tray_factory=lambda **k: pytest.fail("tray"),
-        session_factory=lambda *a, **k: pytest.fail("session"),
-        single_instance=lambda: False,
-    )
-    assert code == 0
-    assert not places.runtime_file.exists()
+    places = places_in(tmp_path)
+    places.data.mkdir(parents=True)
+    places.runtime_file.write_text("the other hub's")
+    places.status_file.write_text("the other hub's")
+    told = konfusion_client(tmp_path)
+    monkeypatch.setenv("KONFUSION_TOOL", "rgbhub")
+    args = {**fakes(), "session_factory": lambda *a, **k: pytest.fail("session")}
+    assert windows.run(places, **args, single_instance=lambda: False) == 0
+    assert places.runtime_file.read_text() == places.status_file.read_text() == "the other hub's"
+    ((kind, text),) = told()
+    assert kind == "problem" and "already running" in text  # Konfusion's own copy cannot run
+
+    # Started by hand: Konfusion's copy may be the one that runs. Nothing to report.
+    monkeypatch.delenv("KONFUSION_TOOL")
+    assert windows.run(places, **args, single_instance=lambda: False) == 0
+    assert len(told()) == 1
 
 
 def test_run_when_it_is_the_only_hub(tmp_path, monkeypatch):
@@ -912,10 +755,175 @@ def test_run_when_it_is_the_only_hub(tmp_path, monkeypatch):
         claims.append(1)
         return True
 
-    code, *_rest = run_platform(
-        tmp_path, monkeypatch, lambda t, s, p: t.quit(), single_instance=claim
-    )
+    code, *_rest = run_platform(tmp_path, monkeypatch, single_instance=claim)
     assert code == 0 and claims == [1]
+
+
+# --- what Konfusion is told ------------------------------------------------------------------
+
+CLIENT = """
+import json, pathlib
+def _say(kind, *args, tool=None):
+    assert tool == "rgbhub"
+    with open(pathlib.Path(__file__).with_name("said"), "a") as file:
+        file.write(json.dumps([kind, *args]) + "\\n")
+def ok(text, tool=None): _say("ok", text, tool=tool)
+def problem(text, tool=None): _say("problem", text, tool=tool)
+def notify(title, body="", tool=None): _say("notify", title, body, tool=tool)
+"""
+
+
+def konfusion_client(tmp_path, code=CLIENT):
+    """Install a fake Konfusion; returns a function giving what it was told."""
+    folder = tmp_path / "Local" / "Konfusion-app" / "hub"
+    folder.mkdir(parents=True)
+    (folder / "konfusion_client.py").write_text(code)
+    said = folder / "said"
+    return lambda: [json.loads(x) for x in said.read_text().splitlines()] if said.exists() else []
+
+
+def test_run_tells_konfusion_once_that_the_lights_run(tmp_path, monkeypatch):
+    told = konfusion_client(tmp_path)
+    run_platform(tmp_path, monkeypatch)
+    assert told() == [["ok", "Lights running"]]
+
+
+@pytest.mark.parametrize("code", ["", "syntax error(", "raise SystemExit(3)", "def ok(): pass"])
+def test_run_with_a_broken_or_old_konfusion_client(tmp_path, monkeypatch, code):
+    konfusion_client(tmp_path, code)
+    assert run_platform(tmp_path, monkeypatch)[0] == 0
+
+
+@pytest.fixture
+def main_env(tmp_path):
+    """main() with its folders under tmp_path, and the log handlers removed afterwards."""
+    root = logging.getLogger()
+    before = list(root.handlers)
+    yield places_in(tmp_path)
+    for handler in root.handlers[:]:
+        if handler not in before:
+            root.removeHandler(handler)
+            handler.close()
+
+
+def test_main_reports_an_error_to_the_log_and_konfusion(tmp_path, monkeypatch, main_env):
+    told = konfusion_client(tmp_path)
+    monkeypatch.setattr(windows, "in_virtual_machine", lambda: False)
+
+    def broken(places):
+        raise OSError("no such thing")
+
+    monkeypatch.setattr(windows, "run", broken)
+    monkeypatch.setattr(sys, "stdout", None)  # as under pythonw.exe
+    monkeypatch.setattr(sys, "stderr", None)
+    assert windows.main([]) == 1
+    assert "no such thing" in main_env.log_file.read_text()
+    ((kind, text),) = told()
+    assert kind == "problem" and "no such thing" in text
+
+
+def test_run_logs_how_to_approve_an_update_that_waits(tmp_path, monkeypatch, caplog):
+    """The updater of a tray version recorded it; the menu that offered it is gone."""
+    sha = "e" * 40
+    places = places_in(tmp_path)
+    root = tmp_path / "Local" / "Programs" / "RGB-Hub"
+    root.mkdir(parents=True)
+    places.data.mkdir(parents=True)
+    (root / "current.txt").write_text(sha + "\n")
+    pending = places.data / "pending-privileged.json"
+    pending.write_text(json.dumps({"version": sha, "changes": ["helper/x.py"]}))
+    with caplog.at_level(logging.WARNING):
+        run_platform(tmp_path, monkeypatch)
+    assert "approve-privileged.ps1" in caplog.text and str(root / "versions" / sha) in caplog.text
+    caplog.clear()
+
+    (root / "current.txt").write_text("a" * 40)  # gone back: not that version's any more
+    with caplog.at_level(logging.WARNING):
+        run_platform(tmp_path, monkeypatch)
+    assert "approve-privileged" not in caplog.text
+
+
+# --- a real start: launcher and hub as processes, with fakes for the devices ----------------
+
+
+def load_old_launcher():
+    """<root>\\launcher.py as it is on PCs that had the tray version: an update does
+    not replace it. The file is a verbatim copy."""
+    path = Path(__file__).with_name("data") / "launcher_847df54.py"
+    spec = importlib.util.spec_from_file_location("old_launcher", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def installed(tmp_path, monkeypatch):
+    """(root, version, places): this code installed as a version, in temporary
+    folders, with an empty stand-in for the USB library."""
+    version = "c" * 40
+    root = tmp_path / "Local" / "Programs" / "RGB-Hub"
+    folder = root / "versions" / version
+    skip = shutil.ignore_patterns("__pycache__")
+    shutil.copytree(SERVICE / "rgbhub", folder / "service" / "rgbhub", ignore=skip)
+    (folder / "site-packages").mkdir()
+    (folder / "site-packages" / "hid.py").write_text("def enumerate(*args): return []\n")
+    (root / "current.txt").write_text(version + "\n")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    return root, version, places_in(tmp_path)
+
+
+def wait_for(condition, seconds=30):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, "waited too long"
+        time.sleep(0.05)
+
+
+def test_new_version_checks_and_starts_under_the_old_launcher(installed):
+    root, version, places = installed
+    old = load_old_launcher()
+    assert old.main(["--root", str(root), "--self-check", version]) == 0  # asked before activating
+
+    class Enough(Exception):
+        pass
+
+    def no_second_start(_seconds):
+        raise Enough
+
+    seen = {}
+
+    def end_it():
+        wait_for(places.runtime_file.exists)
+        wait_for(lambda: "RGB-Hub running" in places.log_file.read_text())
+        time.sleep(1)  # an unread or closed stdin must not stop it
+        seen.update(json.loads(places.runtime_file.read_text()))
+        os.kill(seen["pid"], 9)
+
+    ender = threading.Thread(target=end_it, daemon=True)
+    ender.start()
+    with pytest.raises(Enough):  # it ran until it was ended, then would be started again
+        old.supervise(root, old.run_child, python=sys.executable, sleep=no_second_start)
+    ender.join(5)
+    assert old_updater_accepts(seen)
+
+
+def test_launcher_once_takes_the_hub_with_it(installed):
+    """Konfusion ends only the process it started. A hub left behind would keep
+    the next one from starting."""
+    root, _version, places = installed
+    command = [sys.executable, str(Path(launcher.__file__)), "--root", str(root), "--once"]
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_for(places.runtime_file.exists)
+        pid = json.loads(places.runtime_file.read_text())["pid"]
+        time.sleep(1)
+        assert process.poll() is None and places.runtime_file.exists()  # it stays
+    finally:
+        process.kill()
+        process.wait(5)
+    wait_for(lambda: not places.runtime_file.exists())
+    assert json.loads(places.status_file.read_text()) == {}  # it stopped properly
+    wait_for(lambda: not Path(f"/proc/{pid}").exists())
 
 
 # --- one hub at a time, missed sleeps ------------------------------------------------------
@@ -986,147 +994,3 @@ def test_launcher_self_check_refuses_odd_versions(tmp_path):
     root = make_root(tmp_path, "aaa", current="aaa")
     for name in ("..", "missing", "../aaa"):
         assert launcher.main(["--root", str(root), "--self-check", name], spawn=pytest.fail) == 1
-
-
-# --- updates waiting for approval, messages from the updater ------------------------------
-
-
-def post(info, path, body):
-    import http.client
-
-    connection = http.client.HTTPConnection("127.0.0.1", info["port"], timeout=5)
-    connection.request(
-        "POST",
-        path,
-        body=json.dumps(body).encode(),
-        headers={"X-RGBHub-Token": info["token"], "Content-Type": "application/json"},
-    )
-    status = connection.getresponse().status
-    connection.close()
-    return status
-
-
-def test_run_shows_the_updaters_messages_and_offers_approval(tmp_path, monkeypatch):
-    sha = "d" * 40
-    approved = []
-    seen = {}
-
-    def act(t, s, places):
-        info = json.loads(places.runtime_file.read_text())
-        assert t.approve_update is None  # nothing waits yet
-        assert post(info, "/api/notify", {"text": "RGB-Hub updated to ddddddd"}) == 204
-        body = {"version": sha, "changes": ["helper/rgbhub_ram_helper_windows.py"]}
-        assert post(info, "/api/approve-pending", body) == 204
-        for _ in range(100):
-            if t.approve_update is not None:
-                break
-            threading.Event().wait(0.02)
-        seen["pending"] = json.loads(places.pending_file.read_text())
-        t.approve_update()
-        places.pending_file.unlink()  # what approve-privileged.ps1 does once it is done
-        monkeypatch.setattr(windows, "LOOK_AGAIN_MS", 50)
-        for _ in range(400):
-            if t.approve_update is None:
-                break
-            threading.Event().wait(0.02)
-        seen["after"] = t.approve_update
-        t.quit()
-
-    monkeypatch.setattr(windows, "LOOK_AGAIN_MS", 50)
-    code, places, _opened, _device = run_platform(
-        tmp_path, monkeypatch, act, approve=approved.append, current_version=lambda: sha
-    )
-    assert code == 0
-    t = FakeTray.instances[0]
-    assert t.messages == ["RGB-Hub updated to ddddddd"]
-    assert seen["pending"] == {"version": sha, "changes": ["helper/rgbhub_ram_helper_windows.py"]}
-    assert approved == [sha]
-    assert seen["after"] is None  # hidden again once approved
-
-
-def test_run_offers_an_approval_that_waited_from_before(tmp_path, monkeypatch):
-    sha = "e" * 40
-    places = windows.Places.from_environ(
-        {"APPDATA": str(tmp_path / "Roaming"), "LOCALAPPDATA": str(tmp_path / "Local")}
-    )
-    windows.write_pending(places.pending_file, sha, ["install/windows/finish-setup.ps1"])
-    approved = []
-
-    def act(t, s, places):
-        t.approve_update()
-        t.quit()
-
-    run_platform(tmp_path, monkeypatch, act, approve=approved.append, current_version=lambda: sha)
-    assert approved == [sha]
-
-
-def test_run_offers_approval_only_for_the_running_version(tmp_path, monkeypatch):
-    """After a roll-back current.txt names the old version again: the failed
-    version's approval is not offered."""
-    sha, old = "e" * 40, "a" * 40
-    places = windows.Places.from_environ(
-        {"APPDATA": str(tmp_path / "Roaming"), "LOCALAPPDATA": str(tmp_path / "Local")}
-    )
-    windows.write_pending(places.pending_file, sha, ["helper/rgbhub_ram_helper.py"])
-    running = [sha]
-    seen = {}
-    monkeypatch.setattr(windows, "LOOK_AGAIN_MS", 50)
-
-    def act(t, s, places):
-        seen["before"] = t.approve_update is not None
-        running[0] = old  # rolled back
-        for _ in range(200):
-            if t.approve_update is None:
-                break
-            threading.Event().wait(0.02)
-        seen["after"] = t.approve_update
-        t.quit()
-
-    run_platform(tmp_path, monkeypatch, act, current_version=lambda: running[0])
-    assert seen == {"before": True, "after": None}
-
-
-def test_running_version_reads_current_txt(tmp_path):
-    assert windows.running_version(tmp_path) is None
-    (tmp_path / "current.txt").write_text("f" * 40 + "\n")
-    assert windows.running_version(tmp_path) == "f" * 40
-    (tmp_path / "current.txt").write_text("..\\x\n")
-    assert windows.running_version(tmp_path) is None
-
-
-def test_read_pending_refuses_odd_versions(tmp_path):
-    path = tmp_path / "pending-privileged.json"
-    assert windows.read_pending(path) is None
-    for text in ("not json", "[1]", '{"version": "..\\\\x"}', '{"version": 5}'):
-        path.write_text(text)
-        assert windows.read_pending(path) is None, text
-
-
-def test_approve_update_asks_for_admin_rights_with_the_installed_script(tmp_path):
-    calls = []
-    sha = "f" * 40
-    root = Path("C:/Users/jercl/AppData/Local/Programs/RGB-Hub")
-    programs = Path("C:/Program Files/RGB-Hub")
-    windows.approve_update(sha, root, programs, popen=lambda cmd, **kw: calls.append(cmd))
-    ((cmd),) = calls
-    assert cmd[:4] == ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command"]
-    assert cmd[4].startswith("Start-Process powershell.exe -Verb RunAs -ArgumentList '")
-    script = programs / "install" / "windows" / "approve-privileged.ps1"
-    assert f'-File "{script}" -From "{root / "versions" / sha}"' in cmd[4]
-
-    calls.clear()
-    windows.approve_update("../x", root, programs, popen=lambda cmd, **kw: calls.append(cmd))
-    odd = Path("C:/it's/RGB-Hub")
-    windows.approve_update(sha, odd, programs, popen=lambda cmd, **kw: calls.append(cmd))
-    assert calls == []
-
-
-def test_tray_notify_shows_a_message(monkeypatch):
-    fake = FakePystray()
-    monkeypatch.setitem(sys.modules, "pystray", fake)
-    t, _state = make_tray()
-    t.notify("before the icon")  # only logged
-    t.start()
-    t.notify("RGB-Hub updated")
-    assert fake.notes == [("RGB-Hub updated", "RGB-Hub")]
-    t.stop()

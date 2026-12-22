@@ -417,7 +417,7 @@ def test_find_sticks_dmi_survives_a_missing_tool():
     assert find_sticks_dmi(command=["/no/such/dmidecode"]) == []
 
 
-def test_acpi_bus_trusts_the_platforms_list_of_sticks(tmp_path):
+def test_acpi_bus_trusts_the_platforms_list_of_sticks(monkeypatch):
     import importlib.util
     from pathlib import Path
 
@@ -429,7 +429,7 @@ def test_acpi_bus_trusts_the_platforms_list_of_sticks(tmp_path):
     spec.loader.exec_module(helper)
     sent = []
     helper.call_bios = lambda command: sent.append(command) or helper.REPLY_OK + "}"
-    helper.time.sleep = lambda seconds: None
+    monkeypatch.setattr(helper.time, "sleep", lambda seconds: None)
     send = AcpiRamBus(helper, lambda: [LEFT]).send
     send([(LEFT, 0x20, 50)])
     assert len(sent) == 1

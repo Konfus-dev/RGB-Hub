@@ -12,12 +12,13 @@
     C:\\Program Files\\RGB-Hub\\  (admin-writable only: the RAM helper runs with full rights)
         python\\  helper\\  install\\windows\\*.ps1
 
-    %LOCALAPPDATA%\\rgbhub\\runtime.json   how to reach the running hub (pid, port, token)
+    %LOCALAPPDATA%\\rgbhub\\runtime.json   the running hub (its pid, and since when)
 
 The updater runs with the owner's normal rights. A version that changes the RAM
-helper or the setup scripts is applied except for those; the hub's tray menu
-then offers "Approve update...", which asks Windows for admin rights (UAC) and
-copies them into Program Files (approve-privileged.ps1).
+helper or the setup scripts is applied except for those. They are noted in
+%LOCALAPPDATA%\\rgbhub\\pending-privileged.json and wait until the owner runs
+approve-privileged.ps1 with admin rights, which copies them into Program Files;
+the log says how.
 
 Only standard-library modules here; programs are run with `subprocess`.
 """
@@ -29,11 +30,10 @@ import shutil
 import subprocess
 import time
 import tomllib
-import urllib.request
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
-from rgbhub.updater import UpdateError, is_sha
+from rgbhub.updater import UpdateError, is_sha, konfusion
 from rgbhub.updater.stable import refresh_updater_copy
 from rgbhub.updater.store import _safe_parts
 
@@ -41,9 +41,8 @@ log = logging.getLogger("rgbhub.updater")
 
 TASK = "RGB-Hub"  # the scheduled task that runs launcher.py at sign-in
 CREATE_NO_WINDOW = 0x08000000  # no console window flashing up from pythonw.exe
-OLD_EXIT_WAIT_S = 20  # how long the old hub gets to end after its task is ended
+OLD_EXIT_WAIT_S = 20  # how long the old hub gets to stop after it was asked to
 NEW_START_WAIT_S = 60  # how long the launcher may take to start the new hub
-HTTP_TIMEOUT_S = 10
 # What finish-setup.ps1 installs into Program Files: (folder in a version, files).
 PRIVILEGED = (("helper", "*.py"), ("install/windows", "*.ps1"), ("install/windows", "*.py"))
 # ...except the installer, which runs with the owner's rights (as verify_update.py's list).
@@ -76,10 +75,6 @@ def _pid_alive(pid: int) -> bool:
         return True
     done = _run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"], timeout=30)
     return f'","{pid}",' in (done.stdout or "")
-
-
-# Never through a proxy: the hub is on this computer.
-_urlopen = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
 
 
 def _local_appdata() -> Path:
@@ -154,8 +149,8 @@ class WindowsLayout:
         program_files: Path | None = None,
         data: Path | None = None,
         wheels: Path | None = None,
-        urlopen=None,
         pid_alive=_pid_alive,
+        is_hub=None,
     ):
         """`wheels`: a folder of wheels to unpack instead of running pip (the
         first install, made from Ubuntu, where Windows' Python cannot run)."""
@@ -166,8 +161,8 @@ class WindowsLayout:
         self.wheels = Path(wheels) if wheels else None
         self._run = run
         self._sleep = sleep
-        self._urlopen = urlopen or _urlopen
         self._pid_alive = pid_alive
+        self._is_hub = is_hub or self._process_is_hub
         self._started_before: float | None = None
         self._left_quit = False
         self._activated: Path | None = None
@@ -185,7 +180,8 @@ class WindowsLayout:
             raise UpdateError(f"{what} failed ({done.returncode}) {' '.join(detail)}".strip())
 
     def _hub(self) -> dict | None:
-        """The running hub's runtime.json ({"pid", "port", "token", "started"}), or None."""
+        """The running hub's runtime.json ({"pid", "started"} count), or None.
+        A hub that died without cleaning up leaves its file behind."""
         try:
             info = json.loads((self.data / "runtime.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -193,30 +189,31 @@ class WindowsLayout:
         if not (
             isinstance(info, dict)
             and type(info.get("pid")) is int
-            and type(info.get("port")) is int
-            and isinstance(info.get("token"), str)
             and type(info.get("started")) in (int, float)
         ):
             return None
         return info
 
-    def _post(self, path: str, payload: dict | None) -> bool:
-        """POST to the running hub; True if it took it."""
-        info = self._hub()
-        if info is None:
-            return False
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{info['port']}{path}",
-            data=json.dumps(payload).encode() if payload is not None else b"",
-            headers={"X-RGBHub-Token": info["token"], "Content-Type": "application/json"},
-            method="POST",
+    def _process_is_hub(self, pid: int) -> bool:
+        """Is process `pid` a hub started by our launcher, and not a program that
+        got its pid later? False too when Windows does not say."""
+        ask = (
+            "[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
+            f"Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' | "
+            "Select-Object ExecutablePath, CommandLine | ConvertTo-Json"
         )
+        cmd = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ask]
         try:
-            with self._urlopen(request, timeout=HTTP_TIMEOUT_S) as reply:
-                return 200 <= reply.status < 300
-        except (OSError, ValueError) as e:  # URLError and HTTPError are OSErrors
-            log.info("the hub did not take %s: %s", path, e)
+            done = self._run(cmd, timeout=30, encoding="utf-8-sig", stdin=subprocess.DEVNULL)
+            info = json.loads(done.stdout)
+            exe, command = info["ExecutablePath"], info["CommandLine"]
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
             return False
+        if not (isinstance(exe, str) and isinstance(command, str)):
+            return False
+        ours = PureWindowsPath(str(self.root)) / "python"
+        # In the launcher's CHILD_CODE; not in the launcher's or the updater's own command.
+        return PureWindowsPath(exe).parent == ours and "rgbhub.__main__" in command
 
     def _write_json(self, path: Path, data: dict) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -284,11 +281,31 @@ class WindowsLayout:
         return changed
 
     def request_privileged(self, new: Path, changes: list[str]) -> None:
-        """The hub records it and shows "Approve update..." in its tray menu. With
-        no hub running, the record is written here; the hub offers it when it starts."""
+        """Only noted: the owner installs them (see pending_notice)."""
         pending = {"version": Path(new).name, "changes": list(changes)}
-        if not self._post("/api/approve-pending", pending):
-            self._write_json(self.data / "pending-privileged.json", pending)
+        self._write_json(self.data / "pending-privileged.json", pending)
+        log.warning("%s", self._how_to_approve(Path(new).name))
+
+    def _how_to_approve(self, version: str) -> str:
+        script = self.program_files / "install" / "windows" / "approve-privileged.ps1"
+        return (
+            f"The parts of update {version[:7]} that need admin rights are not installed yet. "
+            'To install them, run this in a PowerShell window opened with "Run as '
+            f'administrator": powershell -ExecutionPolicy Bypass -File "{script}" '
+            f'-From "{self.root / "versions" / version}"'
+        )
+
+    def pending_notice(self) -> str | None:
+        """What the owner still has to do for the active version, if anything. (After
+        a roll-back, the parts of the version that failed are not wanted.)"""
+        try:
+            text = (self.data / "pending-privileged.json").read_text(encoding="utf-8")
+            version = json.loads(text)["version"]
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
+        if not is_sha(version) or version != self.current_commit():
+            return None
+        return self._how_to_approve(version)
 
     def activate(self, version: Path) -> None:
         version = Path(version)
@@ -302,34 +319,40 @@ class WindowsLayout:
         self._activated = version
 
     def restart_hub(self) -> None:
-        """Ask the hub to restart (the launcher then starts the version current.txt
-        names); if it cannot be reached, restart the scheduled task."""
+        """End the running hub and run its task again: the launcher then starts the
+        version current.txt names."""
         info = self._hub()
         self._started_before = info["started"] if info else None
-        self._left_quit = False
-        if self._post("/api/restart", None):
-            return
+        self._left_quit = info is None
         if info is None:
             # No runtime.json: the owner quit the hub. Not ours to start again.
             log.info("the hub is not running (the owner quit it); not starting it")
-            self._left_quit = True
             return
-        log.info("the hub did not answer; restarting the %r task", TASK)
+        pid = info["pid"]
+        running = self._pid_alive(pid) and self._is_hub(pid)
+        if running:
+            # Asked, it leaves the Default look and ends with 0, so its launcher ends too.
+            self._run([self._taskkill(), "/PID", str(pid)])
+            running = not self._ended(pid)
+        # A launcher still there would start the hub itself, or keep /Run from working.
         self._run(["schtasks", "/End", "/TN", TASK])
-        self._end_old_hub(info["pid"])
+        if running and self._pid_alive(pid) and self._is_hub(pid):
+            log.info("the old hub (pid %s) did not end; stopping it", pid)
+            self._run([self._taskkill(), "/PID", str(pid), "/T", "/F"])
         self._check(["schtasks", "/Run", "/TN", TASK], "starting the hub")
 
-    def _end_old_hub(self, pid: int) -> None:
-        """Make sure process `pid` is gone before the task is run again (two hubs
-        would fight over the lights): wait for it, then force it."""
+    @staticmethod
+    def _taskkill() -> str:
+        system = Path(os.environ.get("SystemRoot") or "C:\\Windows")
+        return str(system / "System32" / "taskkill.exe")
+
+    def _ended(self, pid: int) -> bool:
+        """Wait for the old hub to go: two would fight over the lights."""
         for _ in range(OLD_EXIT_WAIT_S):
             if not self._pid_alive(pid):
-                return
+                return True
             self._sleep(1)
-        if self._pid_alive(pid):
-            log.info("the old hub (pid %s) did not end; stopping it", pid)
-            system = Path(os.environ.get("SystemRoot") or "C:\\Windows")
-            self._run([str(system / "System32" / "taskkill.exe"), "/PID", str(pid), "/T", "/F"])
+        return False
 
     def hub_healthy(self, wait_s: int) -> bool:
         """A new hub started (runtime.json's `started` changed) and is the same,
@@ -366,9 +389,9 @@ class WindowsLayout:
         return False
 
     def notify(self, text: str) -> None:
-        """A balloon from the hub's tray icon; just the log if the hub isn't running."""
-        if not self._post("/api/notify", {"text": text}):
-            log.info("%s", text)
+        """The log, and Konfusion where it is installed."""
+        log.info("%s", text)
+        konfusion.tell(self.data.parent, "notify", "RGB Hub", text)
 
     def current_commit(self) -> str | None:
         try:

@@ -52,4 +52,4 @@ def test_repo_root_lookups_resolve():
         for number, text in pattern.findall(source.read_text(encoding="utf-8")):
             found += 1
             assert (source.parents[int(number)] / text).exists(), (source, number, text)
-    assert found >= 3
+    assert found

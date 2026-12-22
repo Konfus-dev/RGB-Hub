@@ -10,9 +10,8 @@ using it, see the [README](../README.md).
 - Put the owner's own images on the cooler LCD and keep them there.
 - Set colour, effect and brightness for the case lights, the RAM sticks and
   the keyboard.
-- One place for all of it: a page in Konfusion on Ubuntu, an icon in the tray
-  on Windows that opens a settings window; each with an Auto tab and a tab per
-  device. The hub itself has no window on Ubuntu and works without Konfusion.
+- One place for all of it: a page in Konfusion, with an Auto tab and a tab per
+  device. The hub itself has no window and works without Konfusion.
 - Run on Ubuntu (GNOME), Batocera and Windows from the same core, and make
   a new system one more folder that fills in a few named interfaces.
 - Keep each installed copy up to date by itself, safely (see "Updates").
@@ -43,8 +42,8 @@ using it, see the [README](../README.md).
  Batocera service switch |                 |
  and game hook ----------+-> batocera/ ----+--> Hub --> OmenPc ---------> LcdStreamer -> HidBus --------> cooler LCD
                          |                 |     |        |------------> Lights ------> OpenRGB or      case lights
- Windows tray icon and --+-> windows/ -----+     |        |                             case_board.py
- settings web page                               |        \------------> RamLights ---> RamBus --------> RAM
+                         +-> windows/ -----+     |        |                             case_board.py
+                                                 |        \------------> RamLights ---> RamBus --------> RAM
                                                  \----> IqunixKeyboard -> Lights ------> HidBus --------> keyboard
 ```
 
@@ -81,7 +80,7 @@ interfaces").
 
 | | GNOME desktop | Batocera | Windows |
 |---|---|---|---|
-| Front end | A JSON file, written by Konfusion's settings page or by hand; the Shell extension reports the focused app | Service switch, game hook, a JSON file | Tray icon (`windows/tray.py`) and a settings web page (`frontends/web/`, served by `core/web.py`) in an Edge app window |
+| Front end | A JSON file, written by Konfusion's settings page or by hand; the Shell extension reports the focused app | Service switch, game hook, a JSON file | The same JSON file, written by Konfusion's settings page or by hand |
 | Settings store (`core/json_store.py`) | JSON file, `~/.config/rgbhub/settings.json` | JSON file | JSON file, `%APPDATA%\rgbhub\settings.json` |
 | USB devices (`HidBus`) | hidraw (`linux/hidraw.py`) | hidraw | hidapi (`windows/hid.py`) |
 | Case lights | OpenRGB server (`linux/openrgb.py`) | own driver (`case_board.py`) | own driver (`case_board.py`) |
@@ -282,8 +281,8 @@ largest picture in it) or, for a Store app, from the logos its package
 names in its manifest (`icons.py`). With nothing in focus the LCD shows the
 LCD folder, else the wallpaper Windows is showing now, else a Windows logo
 (`wallpaper.py`). RGB-Hub only reads the wallpaper; with Windows' own
-Slideshow setting it changes by itself. The tray menu, the lock screen,
-Start and RGB-Hub's own settings window do not count as an app in front.
+Slideshow setting it changes by itself. The lock screen, Start and
+RGB-Hub's settings page do not count as an app in front.
 
 ## Sleep
 
@@ -310,11 +309,13 @@ it switches everything back on.
   hardware detectors that the restricted config does not switch off.
 - **Batocera**: the service script keeps the program running itself,
   restarting it after a crash with a growing pause.
-- **Windows**: three scheduled tasks start at sign-in. Quitting from the tray
-  stops the hub for good; any other exit makes the launcher
-  (`windows/launcher.py`) start it again. Inside the WinBridge virtual
-  machine, which boots this same Windows, none of it starts: the lights belong
-  to the real PC.
+- **Windows**: three scheduled tasks start at sign-in. The launcher
+  (`windows/launcher.py`) starts the hub again unless it was asked to stop.
+  With `launcher.py --once` it does not: it runs the hub once and passes its
+  exit code on, for Konfusion, which restarts it itself. Konfusion can only end
+  the launcher, so the hub holds a pipe to it and stops when that closes.
+  Inside the WinBridge virtual machine, which boots this same Windows, none of
+  it starts: the lights belong to the real PC.
 - A settings file that cannot be read (half-saved, or with a typo) changes
   nothing: the last good settings stay in force, the problem is logged once,
   and the hub does not write to the file until it is repaired.
@@ -381,8 +382,8 @@ touched by it.
   hub restarts. The last few versions are kept.
 - **Rollback.** If the restarted hub exits or crashes within a minute, the
   updater switches back to the previous version, remembers the bad commit
-  and skips it until `main` moves on. It says so in its log and, on Ubuntu
-  and Windows, with a notification.
+  and skips it until `main` moves on. It says so in its log and with a
+  notification (on Windows only where Konfusion is installed).
 - **When.** At once on Ubuntu and Windows (the lights show the Default look
   for a moment while the hub restarts). On Batocera only when no game is
   running.
@@ -392,8 +393,9 @@ touched by it.
   who could push to the repository would get administrator rights on
   every machine. The updater runs with your normal rights, installs
   everything else, and asks you to approve that part: a notification and a
-  password prompt (`pkexec`) on Ubuntu; "Approve update..." in the tray menu
-  and one admin prompt (UAC) on Windows. On Windows the admin step checks
+  password prompt (`pkexec`) on Ubuntu; on Windows it is noted in
+  `pending-privileged.json` and the logs give the command to run as
+  administrator. That admin step checks
   those files against GitHub's own copy before installing them. Batocera
   runs everything as root already, so it updates everything.
 - **Settings are never changed by an update.** A new GNOME extension takes

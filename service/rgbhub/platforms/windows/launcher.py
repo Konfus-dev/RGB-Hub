@@ -7,7 +7,7 @@ Setup copies this file to the install folder (the root):
     <root>\\current.txt            the name of the version to run
     <root>\\python\\pythonw.exe     Python, without a console window
     <root>\\versions\\<v>\\service        the rgbhub package
-    <root>\\versions\\<v>\\site-packages  its libraries (hidapi, pystray, Pillow, ...)
+    <root>\\versions\\<v>\\site-packages  its libraries (hidapi, Pillow, ...)
 
 At sign-in Windows runs `pythonw.exe launcher.py`. It runs the hub of the
 version named in current.txt as a child process and watches it:
@@ -18,6 +18,11 @@ version named in current.txt as a child process and watches it:
   2 minutes of starting, are treated like crashes;
 - anything else (a crash): start again after a pause of 5 seconds, doubling
   each time up to 5 minutes, back to 5 seconds once a run lasted 2 minutes.
+
+`pythonw.exe launcher.py --once` is for a program that watches and restarts by
+itself (Konfusion): it runs the hub of current.txt's version once and ends with
+its exit code. When this process is ended, however that happens, the hub stops
+by itself, so none is left behind.
 
 `python.exe launcher.py --self-check <v>` builds version <v>'s devices on
 fakes and returns that check's exit code, 0 if it can (the updater asks this
@@ -36,6 +41,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 EXIT_QUIT = 0
@@ -46,6 +52,9 @@ GOOD_RUN_S = 120  # a run this long was not a crash loop: pause from the start a
 RESTART_PAUSE_S = 2  # between a restart request and the new start
 MAX_QUICK_RESTARTS = 5  # more restart requests than this, each soon after a start: a loop
 LOG_BYTES = 1_000_000
+# Tells the hub to stop when its stdin closes. A variable and not an option: a
+# version that does not know it ignores it.
+STOP_WITH_STDIN = "RGBHUB_STOP_WITH_STDIN"
 
 # Run in the child: put the version's folders first on the path and start the hub.
 CHILD_CODE = (
@@ -137,15 +146,30 @@ def supervise(
         pause = min(pause * 2, LONGEST_PAUSE_S)
 
 
+def run_once(root: Path, spawn: Callable[[list[str]], int], python: str) -> int:
+    """Run the hub once. Returns its exit code, or 1 if there is nothing to run."""
+    version = read_current(root)
+    if version is None:
+        log.error("No version to run: %s is missing or names none", root / "current.txt")
+        return 1
+    log.info("Starting RGB-Hub version %s, once", version)
+    code = spawn(child_command(python, version_paths(root, version), HUB_ARGS))
+    log.info("RGB-Hub ended (exit code %s)", code)
+    return code
+
+
 def data_dir() -> Path:
     """%LOCALAPPDATA%\\rgbhub: the logs."""
     base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
     return Path(base) / "rgbhub"
 
 
-def run_child(command: list[str]) -> int:
+def run_child(command: list[str], stop_with_us: bool = False) -> int:
     """Run the hub and wait for it. What it writes to stderr before its own
-    log is set up (an import error, say) goes to hub-errors.log."""
+    log is set up (an import error, say) goes to hub-errors.log.
+
+    `stop_with_us`: the hub holds a pipe to this process, which Windows closes
+    when this process ends."""
     folder = data_dir()
     folder.mkdir(parents=True, exist_ok=True)
     errors = folder / "hub-errors.log"
@@ -156,6 +180,14 @@ def run_child(command: list[str]) -> int:
         pass
     try:
         with open(errors, "ab") as stderr:
+            if stop_with_us:
+                return subprocess.Popen(
+                    command,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr,
+                    env={**os.environ, STOP_WITH_STDIN: "1"},
+                ).wait()
             return subprocess.run(
                 command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr
             ).returncode
@@ -189,11 +221,19 @@ def _run_plain(command: list[str]) -> int:
     return subprocess.run(command, stdin=subprocess.DEVNULL).returncode
 
 
+def for_sys_exit(code: int) -> int:
+    """Windows' exit codes are unsigned (a crash is 0xC0000005, say), but sys.exit
+    takes only signed 32-bit numbers there and changes any other."""
+    return code - 2**32 if code > 0x7FFFFFFF else code
+
+
 def main(argv: list[str] | None = None, spawn: Callable[[list[str]], int] | None = None) -> int:
     """`spawn` runs a command and returns its exit code (tests pass a fake)."""
     parser = argparse.ArgumentParser(description="Start RGB-Hub and keep it running.")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent)
-    parser.add_argument("--self-check", metavar="VERSION", help="check a version, run nothing")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true", help="run the hub once, pass its exit code")
+    mode.add_argument("--self-check", metavar="VERSION", help="check a version, run nothing")
     args = parser.parse_args(argv)
     if args.self_check:
         named = Path(args.self_check)
@@ -207,8 +247,11 @@ def main(argv: list[str] | None = None, spawn: Callable[[list[str]], int] | None
         command = child_command(sys.executable, paths, ["--self-check", *HUB_ARGS])
         return (spawn or _run_plain)(command)
     _setup_logging()
-    return supervise(args.root, spawn or run_child, windowless_python(sys.executable))
+    python = windowless_python(sys.executable)
+    if args.once:
+        return run_once(args.root, spawn or partial(run_child, stop_with_us=True), python)
+    return supervise(args.root, spawn or run_child, python)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(for_sys_exit(main()))

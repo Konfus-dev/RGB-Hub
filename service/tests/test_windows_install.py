@@ -7,7 +7,6 @@ and HTTP requests go to fakes."""
 
 import hashlib
 import importlib.util
-import io
 import json
 import os
 import re
@@ -239,37 +238,13 @@ class FakeRun:
         return subprocess.CompletedProcess(cmd, self.returncode, self.stdout, "boom")
 
 
-class FakeHub:
-    """Answers the layout's HTTP requests to the hub, recording them."""
-
-    def __init__(self, status=204, error=None):
-        self.requests = []
-        self.status = status
-        self.error = error
-
-    def __call__(self, request, timeout=None):
-        body = request.data
-        self.requests.append(
-            (
-                request.full_url,
-                request.get_header("X-rgbhub-token"),
-                json.loads(body) if body else None,
-            )
-        )
-        if self.error:
-            raise self.error
-        response = io.BytesIO(b"")
-        response.status = self.status
-        return response
-
-
 def layout(tmp_path, **kw):
     root = tmp_path / "Programs" / "RGB-Hub"
     root.mkdir(parents=True, exist_ok=True)
     kw.setdefault("run", FakeRun())
     kw.setdefault("sleep", lambda s: None)
-    kw.setdefault("urlopen", FakeHub())
     kw.setdefault("pid_alive", lambda pid: True)
+    kw.setdefault("is_hub", lambda pid: True)
     return WindowsLayout(
         root, program_files=tmp_path / "Program Files" / "RGB-Hub", data=tmp_path / "rgbhub", **kw
     )
@@ -295,17 +270,15 @@ def make_version(root: Path, sha: str, pyproject: str = PYPROJECT) -> Path:
     return v
 
 
-def write_runtime(data_dir: Path, pid=100, port=4321, token="tok", started=1.0):
+def write_runtime(data_dir: Path, pid=100, started=1.0):
     data_dir.mkdir(parents=True, exist_ok=True)
-    info = {"pid": pid, "port": port, "token": token, "started": started}
-    (data_dir / "runtime.json").write_text(json.dumps(info))
+    (data_dir / "runtime.json").write_text(json.dumps({"pid": pid, "started": started}))
 
 
 def test_windows_requirements_come_from_the_windows_extra(tmp_path):
     v = make_version(tmp_path, A)
     assert windows_requirements(v) == [
         "hidapi==0.14.0.post4",
-        "pystray==0.19.5",
         "pillow>=11",
         "icoextract==0.3.1",
     ]
@@ -338,7 +311,7 @@ def test_windows_layout_runs_pip_when_deps_changed(tmp_path):
     a = make_version(lay.root, A)
     (a / "site-packages").mkdir()
     lay.activate(a)
-    b = make_version(lay.root, B, PYPROJECT.replace("pystray==0.19.5", "pystray==0.19.6"))
+    b = make_version(lay.root, B, PYPROJECT.replace("icoextract==0.3.1", "icoextract==0.3.2"))
     lay.prepare(b)
     ((cmd),) = run.calls
     assert cmd[0] == str(lay.root / "python" / "python.exe")
@@ -347,11 +320,10 @@ def test_windows_layout_runs_pip_when_deps_changed(tmp_path):
     assert "install" in cmd and "--only-binary=:all:" in cmd
     target = cmd[cmd.index("--target") + 1]
     assert Path(target).parent == b
-    assert cmd[-4:] == [
+    assert cmd[-3:] == [
         "hidapi==0.14.0.post4",
-        "pystray==0.19.6",
         "pillow>=11",
-        "icoextract==0.3.1",
+        "icoextract==0.3.2",
     ]
     assert (b / "site-packages").is_dir()
 
@@ -382,30 +354,6 @@ def test_windows_layout_privileged_changes(tmp_path):
         "helper/rgbhub_ram_helper_windows.py",
         "install/windows/uninstall.ps1",
     ]
-
-
-def test_windows_layout_request_privileged_goes_through_the_hub(tmp_path):
-    hub = FakeHub()
-    lay = layout(tmp_path, urlopen=hub)
-    write_runtime(lay.data, port=5000, token="secret")
-    new = make_version(lay.root, B)
-    lay.request_privileged(new, ["helper/rgbhub_ram_helper_windows.py"])
-    assert hub.requests == [
-        (
-            "http://127.0.0.1:5000/api/approve-pending",
-            "secret",
-            {"version": B, "changes": ["helper/rgbhub_ram_helper_windows.py"]},
-        )
-    ]
-    assert not (lay.data / "pending-privileged.json").exists()  # the hub writes it
-
-
-def test_windows_layout_request_privileged_without_the_hub_leaves_it_waiting(tmp_path):
-    lay = layout(tmp_path, urlopen=FakeHub(error=OSError("refused")))
-    new = make_version(lay.root, B)
-    lay.request_privileged(new, ["helper/rgbhub_ram_helper.py"])  # no runtime.json at all
-    pending = json.loads((lay.data / "pending-privileged.json").read_text())
-    assert pending == {"version": B, "changes": ["helper/rgbhub_ram_helper.py"]}
 
 
 def test_windows_layout_activate_writes_current_txt(tmp_path):
@@ -440,113 +388,113 @@ def test_windows_layout_self_check_asks_the_launcher(tmp_path):
     assert not layout(tmp_path, run=FakeRun(returncode=1)).self_check(v)
 
 
-def test_windows_layout_restart_and_health(tmp_path):
-    hub = FakeHub()
-    run = FakeRun()
-    lay = layout(tmp_path, urlopen=hub, run=run)
+def test_windows_layout_health(tmp_path):
+    lay = layout(tmp_path)
     write_runtime(lay.data, pid=100, started=1.0)
     lay.activate(make_version(lay.root, A))
-
-    sleeps = []
-
-    def sleep(seconds):
-        sleeps.append(seconds)
-        write_runtime(lay.data, pid=200, started=2.0)  # the launcher started the new hub
-
-    lay._sleep = sleep
     lay.restart_hub()
-    assert hub.requests[-1][0] == "http://127.0.0.1:4321/api/restart"
-    assert run.calls == []
+    lay._sleep = lambda s: write_runtime(lay.data, pid=200, started=2.0)  # the new hub
     assert lay.hub_healthy(0)
     assert (lay.root / "updater" / "run.py").is_file()  # a healthy version's updater
 
     # The new hub went away during the wait: not healthy.
-    lay2 = layout(tmp_path / "2", urlopen=FakeHub(), pid_alive=lambda pid: pid != 300)
+    lay2 = layout(tmp_path / "2", pid_alive=lambda pid: pid != 300)
     write_runtime(lay2.data, pid=100, started=1.0)
     lay2.restart_hub()
-    seen = []
-
-    def sleep2(seconds):
-        seen.append(seconds)
-        write_runtime(lay2.data, pid=300, started=3.0)
-
-    lay2._sleep = sleep2
+    lay2._sleep = lambda s: write_runtime(lay2.data, pid=300, started=3.0)
     assert not lay2.hub_healthy(0)
 
     # No new start at all.
-    lay3 = layout(tmp_path / "3", urlopen=FakeHub())
+    lay3 = layout(tmp_path / "3")
     write_runtime(lay3.data, pid=100, started=1.0)
     lay3.restart_hub()
     assert not lay3.hub_healthy(0)
 
 
-def test_windows_layout_restart_without_the_hub_leaves_a_quit_hub_alone(tmp_path):
-    """No runtime.json and nothing to ask: the owner quit the hub. Do not start it,
-    and do not count that against the new version."""
+def test_windows_layout_restart_takes_a_tray_versions_runtime_file(tmp_path):
+    """Going back to a version with the tray: its hub writes real port and token."""
     run = FakeRun()
-    lay = layout(tmp_path, run=run, urlopen=FakeHub(error=OSError("refused")))
+    lay = layout(tmp_path, run=run)
+    lay.data.mkdir()
+    old = {"pid": 100, "port": 4321, "token": "tok", "started": 1.0}
+    (lay.data / "runtime.json").write_text(json.dumps(old))
+    lay.restart_hub()
+    assert run.calls[-1] == ["schtasks", "/Run", "/TN", "RGB-Hub"]
+
+
+def test_windows_layout_restart_leaves_a_quit_hub_alone(tmp_path):
+    """No runtime.json: the owner quit the hub. Do not start it, and do not
+    count that against the new version."""
+    run = FakeRun()
+    lay = layout(tmp_path, run=run)
     lay.restart_hub()
     assert run.calls == []
     assert lay.hub_healthy(0)
     assert not (lay.root / "updater" / "run.py").exists()  # not seen working: no new updater
 
 
-def test_windows_layout_restart_by_task_waits_for_the_old_hub_to_go(tmp_path):
-    run = FakeRun()
-    alive = {100: 3}  # still running for three checks after the task is ended
-
-    def pid_alive(pid):
-        alive[pid] -= 1
-        return alive[pid] >= 0
-
-    sleeps = []
-    lay = layout(
-        tmp_path,
-        run=run,
-        urlopen=FakeHub(error=OSError("refused")),
-        pid_alive=pid_alive,
-        sleep=sleeps.append,
-    )
-    write_runtime(lay.data, pid=100)
-    lay.restart_hub()
-    assert [c[:2] for c in run.calls] == [["schtasks", "/End"], ["schtasks", "/Run"]]
-    assert sleeps  # it waited for the process to end
-    assert not any("taskkill" in c[0].lower() for c in run.calls)
-
-
-def test_windows_layout_restart_by_task_kills_a_hub_that_will_not_go(tmp_path, monkeypatch):
+def test_windows_layout_restart_forces_a_hub_that_will_not_go(tmp_path, monkeypatch):
     monkeypatch.setenv("SystemRoot", "C:\\Windows")
     run = FakeRun()
     sleeps = []
-    lay = layout(
-        tmp_path,
-        run=run,
-        urlopen=FakeHub(error=OSError("refused")),
-        pid_alive=lambda pid: True,
-        sleep=sleeps.append,
-    )
+    lay = layout(tmp_path, run=run, sleep=sleeps.append)  # alive whatever is done
     write_runtime(lay.data, pid=100)
     lay.restart_hub()
-    assert [c[0] for c in run.calls][0] == "schtasks"
-    kill = run.calls[1]
-    assert kill[0].lower().endswith("taskkill.exe") and "System32" in kill[0]
-    assert kill[1:] == ["/PID", "100", "/T", "/F"]
-    assert run.calls[2] == ["schtasks", "/Run", "/TN", "RGB-Hub"]
+    ask, end, force, start = run.calls
+    assert ask[0].lower().endswith("taskkill.exe") and "System32" in ask[0]
+    assert ask[1:] == ["/PID", "100"]  # politely: it leaves the Default look
+    assert end == ["schtasks", "/End", "/TN", "RGB-Hub"]
+    assert force[1:] == ["/PID", "100", "/T", "/F"]
+    assert start == ["schtasks", "/Run", "/TN", "RGB-Hub"]
     assert 15 <= sum(sleeps) <= 25
 
 
-def test_windows_layout_notify_through_the_hub_else_log(tmp_path, caplog):
-    hub = FakeHub()
-    lay = layout(tmp_path, urlopen=hub)
-    write_runtime(lay.data)
-    lay.notify("RGB-Hub updated to aaaaaaa")
-    assert hub.requests == [
-        ("http://127.0.0.1:4321/api/notify", "tok", {"text": "RGB-Hub updated to aaaaaaa"})
-    ]
-    lay = layout(tmp_path, urlopen=FakeHub(status=403))
-    with caplog.at_level("INFO", logger="rgbhub.updater"):
-        lay.notify("hello there")
-    assert "hello there" in caplog.text
+def test_windows_layout_restart_never_ends_another_program(tmp_path):
+    """A hub that died left its runtime.json, and Windows gave its pid away."""
+    run = FakeRun()
+    sleeps = []
+    lay = layout(tmp_path, run=run, sleep=sleeps.append, is_hub=lambda pid: False)
+    write_runtime(lay.data, pid=100)
+    lay.restart_hub()
+    assert [c[:2] for c in run.calls] == [["schtasks", "/End"], ["schtasks", "/Run"]]
+    assert sleeps == []
+
+
+ROOT = "C:\\Users\\me\\AppData\\Local\\Programs\\RGB-Hub"
+PYTHONW = ROOT + "\\python\\pythonw.exe"
+
+
+@pytest.mark.parametrize(
+    "exe, command, is_hub",
+    [
+        (PYTHONW, "HUB", True),
+        (PYTHONW.upper(), "HUB", True),
+        ("C:\\Python\\pythonw.exe", "HUB", False),
+        (PYTHONW, f'"{PYTHONW}" "{ROOT}\\launcher.py"', False),
+        (PYTHONW, f'"{PYTHONW}" -I "{ROOT}\\updater\\run.py" --platform windows --once', False),
+        ("C:\\Windows\\notepad.exe", "notepad.exe rgbhub.__main__", False),
+        (None, None, False),
+    ],
+)
+def test_windows_layout_recognises_the_hubs_process(exe, command, is_hub):
+    if command == "HUB":
+        from rgbhub.platforms.windows import launcher
+
+        parts = launcher.child_command(PYTHONW, ["service", "site-packages"], launcher.HUB_ARGS)
+        command = subprocess.list2cmdline(parts)
+    run = FakeRun(stdout=json.dumps({"ExecutablePath": exe, "CommandLine": command}))
+    assert WindowsLayout(Path(ROOT), run=run)._is_hub(100) is is_hub
+    assert "ProcessId=100" in run.calls[0][-1]
+
+
+def test_windows_layout_takes_no_answer_for_not_the_hub():
+    assert not WindowsLayout(Path(ROOT), run=FakeRun(stdout=""))._is_hub(100)  # no such process
+    assert not WindowsLayout(Path(ROOT), run=FakeRun(returncode=1))._is_hub(100)
+
+    def broken(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, 30)
+
+    assert not WindowsLayout(Path(ROOT), run=broken)._is_hub(100)
 
 
 def test_windows_layout_never_busy_or_paused(tmp_path):
@@ -609,12 +557,12 @@ def test_first_install_from_ubuntu_unpacks_the_wheels(tmp_path):
                 zf.write(path, f"rgbhub-{A}/{path.relative_to(source)}")
     wheels = tmp_path / "wheels"
     wheels.mkdir()
-    wheel(wheels / "pystray-0.19.5-py2.py3-none-any.whl", {"pystray/__init__.py": b"#"})
+    wheel(wheels / "icoextract-0.3.1-py3-none-any.whl", {"icoextract/__init__.py": b"#"})
     root = tmp_path / "Local" / "Programs" / "RGB-Hub"
     lay = WindowsLayout(root, wheels=wheels, run=FakeRun(returncode=1))  # nothing may be run
     install_mod.install(Store(root), lay, zip_path, A, "windows", check=False)
     assert (root / "current.txt").read_text() == A + "\n"
-    assert (root / "versions" / A / "site-packages" / "pystray" / "__init__.py").is_file()
+    assert (root / "versions" / A / "site-packages" / "icoextract" / "__init__.py").is_file()
     assert (root / "updater" / "run.py").is_file()
     assert Store(root).load()["current"] == A
 
@@ -666,6 +614,18 @@ def test_setup_cmd_does_nothing_in_a_virtual_machine():
     assert "Win32_ComputerSystem" in text and "QEMU" in text
     assert "-Verb RunAs" in text and "finish-setup.ps1" in text and "@USER@" in text
     assert "wmic" not in text.lower()
+
+
+def test_windows_install_has_no_edge_or_tray_text():
+    """Nothing tells the owner to use a tray icon or window that is gone."""
+    files = [p for p in (INSTALL / "windows").iterdir() if p.suffix in (".ps1", ".cmd", ".py")]
+    files += [INSTALL / "install-windows.sh", REPO / "service" / "pyproject.toml"]
+    files += (REPO / "service" / "rgbhub" / "platforms" / "windows").glob("*.py")
+    files += (REPO / "service" / "rgbhub" / "updater").rglob("*.py")
+    assert len(files) > 15
+    for path in files:
+        found = re.search(r"\btray\b|pystray|\bEdge\b|Approve update", path.read_text())
+        assert not found, f"{path.name}: {found[0]}"
 
 
 def test_finish_setup_names_the_tasks_and_services():

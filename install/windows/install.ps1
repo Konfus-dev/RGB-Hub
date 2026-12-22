@@ -144,7 +144,7 @@ function Install-Python($Pins, [string]$Root, [string]$Temp, [string]$Zip) {
         if (Test-Path -LiteralPath $python) { Rename-Item -LiteralPath $python -NewName 'python.old' }
     } catch {
         Remove-Item -LiteralPath $new -Recurse -Force
-        throw "RGB-Hub is running from $python. Quit it (its tray icon, Quit), then run this again."
+        throw "RGB-Hub is running from $python. Stop it (frontends\windows\README.md says how), then run this again."
     }
     Rename-Item -LiteralPath $new -NewName 'python'
     if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force -ErrorAction SilentlyContinue }
