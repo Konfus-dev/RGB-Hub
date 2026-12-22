@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import json
+import os
 
-from rgbhub.core.json_store import JsonSettings
+import pytest
+
+from rgbhub.core import json_store
+from rgbhub.core.json_store import JsonSettings, write_file
 from rgbhub.core.settings_schema import DEFAULTS
 
 
@@ -219,3 +223,35 @@ def test_a_hand_written_file_is_utf8_whatever_the_locale(tmp_path):
         env=env, capture_output=True, text=True, check=True,
     )  # fmt: skip
     assert done.stdout.strip() == r"'/bilder/k\xfcche.png'"
+
+
+def open_elsewhere(monkeypatch, times):
+    """On Windows a file that another program has open cannot be replaced."""
+    replace, tries, waits = os.replace, [], []
+
+    def refused(source, target):
+        tries.append(target)
+        if len(tries) <= times:
+            raise PermissionError(13, "Access is denied")
+        replace(source, target)
+
+    monkeypatch.setattr(json_store.os, "replace", refused)
+    monkeypatch.setattr(json_store, "_sleep", waits.append)
+    return tries, waits
+
+
+def test_write_waits_for_a_reader_to_finish(tmp_path, monkeypatch):
+    path = tmp_path / "status.json"
+    tries, waits = open_elsewhere(monkeypatch, times=2)
+    write_file(path, "new")
+    assert path.read_text() == "new" and len(tries) == 3 and len(waits) == 2
+
+
+def test_write_gives_up_on_a_file_that_stays_open(tmp_path, monkeypatch):
+    path = tmp_path / "status.json"
+    path.write_text("old")
+    _tries, waits = open_elsewhere(monkeypatch, times=99)
+    with pytest.raises(PermissionError):
+        write_file(path, "new")
+    assert path.read_text() == "old"
+    assert 0 < sum(waits) <= 0.1  # the hub's loop stands still meanwhile

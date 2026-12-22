@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import stat
+import subprocess
 import sys
 import urllib.error
 import zipfile
@@ -306,6 +307,21 @@ def test_rollback_raising_still_notifies(store, caplog):
     layout.activate = FakeLayout.activate.__get__(layout)
     assert update_once(FakeGitHub(), store, layout, 0) == "rolled-back"
     assert layout.current == OLD and not store.version_dir(NEW).exists()
+
+
+def test_going_back_is_finished_by_the_next_run(store):
+    """The old version is active again, but its hub was not started."""
+
+    class Stuck(FakeLayout):
+        def restart_hub(self):
+            raise OSError("no scheduler")
+
+    layout = Stuck(healthy=False)
+    assert update_once(FakeGitHub(), store, layout, 0) == "failed"
+    assert layout.current == OLD and "could not be started" in layout.notes[0]
+    layout = FakeLayout(current=OLD)
+    assert update_once(FakeGitHub(), store, layout, 0) == "rolled-back"
+    assert ("restart",) in layout.calls and store.load()["pending"] is None
 
 
 def test_died_between_activate_and_health_check_rolls_back(store):
@@ -674,6 +690,110 @@ def test_updater_restart_ends_pid_then_runs_task(tmp_path):
     assert end == ["schtasks", "/End", "/TN", "RGB-Hub"]  # the launcher, had it stayed
     assert start == ["schtasks", "/Run", "/TN", "RGB-Hub"]
     assert sleeps  # it waited for the process to end
+
+
+class FakeWindows:
+    """A PC with a hub (process 100, version OLD): what the layout's commands do to it."""
+
+    def __init__(self, tmp_path, monkeypatch, is_hub=True, run_codes=(), new_works=True):
+        self.commands, self.notes = [], []
+        self.alive = {100}
+        self.run_codes = list(run_codes)  # of `schtasks /Run`; 0 once used up
+        self.new_works = new_works
+        self.is_hub = is_hub
+        self.tmp_path = tmp_path
+        self.monkeypatch = monkeypatch
+        self.new_layout()
+        self.store = Store(self.layout.root)
+        self.layout.activate(make_version(self.layout.root, OLD))
+        write_runtime(self.layout.data, pid=100)
+
+    def new_layout(self):
+        """As each run of the updater has: it remembers nothing."""
+        wheels = self.tmp_path / "wheels"
+        wheels.mkdir(exist_ok=True)
+        self.layout = layout(
+            self.tmp_path,
+            run=self.run,
+            wheels=wheels,
+            pid_alive=lambda pid: pid in self.alive,
+            is_hub=lambda pid, started: self.is_hub and pid in self.alive,
+        )
+        self.monkeypatch.setattr(self.layout, "notify", self.notes.append)
+        self.monkeypatch.setattr(self.layout, "privileged_changes", lambda old, new: [])
+
+    @property
+    def hub(self):
+        return next(iter(self.alive), None)
+
+    def run(self, cmd, **kw):
+        cmd = [str(c) for c in cmd]
+        code = 0
+        if "taskkill" in cmd[0]:
+            self.commands.append("taskkill")
+            self.alive.discard(int(cmd[2]))
+            (self.layout.data / "runtime.json").unlink()  # it stopped properly
+        elif cmd[0] == "schtasks":
+            self.commands.append(cmd[1])
+            if cmd[1] == "/Run":
+                code = self.run_codes.pop(0) if self.run_codes else 0
+                if code == 0 and (self.new_works or self.layout.current_commit() == OLD):
+                    self.alive = {200 + len(self.commands)}
+                    write_runtime(self.layout.data, pid=self.hub, started=float(self.hub))
+        return subprocess.CompletedProcess(cmd, code, "", "")
+
+    def update(self):
+        self.new_layout()
+        return update_once(FakeGitHub(), self.store, self.layout, 0)
+
+
+def test_windows_update_tries_a_failed_start_again(tmp_path, monkeypatch):
+    pc = FakeWindows(tmp_path, monkeypatch, run_codes=[1])
+    assert pc.update() == "updated"
+    assert pc.commands == ["taskkill", "/End", "/Run", "/Run"] and pc.hub
+
+
+def test_windows_going_back_starts_the_hub_the_update_ended(tmp_path, monkeypatch):
+    """The hub removed its runtime.json when it was asked to stop: that is not
+    the owner who quit it."""
+    pc = FakeWindows(tmp_path, monkeypatch, run_codes=[1, 1])
+    assert pc.update() == "rolled-back"
+    assert pc.hub and pc.layout.current_commit() == OLD
+    assert pc.notes == [f"RGB-Hub update {NEW[:7]} didn't start; went back to {OLD[:7]}"]
+
+
+def test_windows_going_back_from_a_version_that_quits(tmp_path, monkeypatch):
+    pc = FakeWindows(tmp_path, monkeypatch, new_works=False)
+    assert pc.update() == "rolled-back"
+    assert pc.hub and pc.layout.current_commit() == OLD
+
+
+def test_windows_says_when_the_hub_cannot_be_started(tmp_path, monkeypatch):
+    pc = FakeWindows(tmp_path, monkeypatch, run_codes=[1] * 6)
+    assert pc.update() == "failed"
+    assert pc.hub is None and pc.layout.current_commit() == OLD
+    (note,) = pc.notes
+    assert "went back to" in note and "could not be started" in note
+    # The next run, which knows nothing of this one, tries again: no and then yes.
+    assert pc.update() == "failed" and pc.hub is None
+    assert pc.update() == "rolled-back" and pc.hub
+    assert pc.store.load()["pending"] is None
+    assert pc.update() == "bad-commit"  # done; the hub is left alone
+    assert not (pc.layout.data / "hub-to-start").exists()
+
+
+def test_windows_puts_an_update_off_when_it_cannot_tell_the_hub(tmp_path, monkeypatch, caplog):
+    pc = FakeWindows(tmp_path, monkeypatch, is_hub=None)
+    with caplog.at_level(logging.WARNING, logger="rgbhub.updater"):
+        assert pc.update() == "failed"
+    assert "Windows does not say" in caplog.text
+    assert pc.commands == [] and pc.hub == 100 and pc.notes == []
+    assert pc.layout.current_commit() == OLD
+    state = pc.store.load()
+    assert state["bad"] == [] and state["pending"] is None
+    # Once Windows answers, the same version goes in.
+    pc.is_hub = True
+    assert pc.update() == "updated"
 
 
 def test_updater_notify_logs_without_hub(tmp_path, caplog):

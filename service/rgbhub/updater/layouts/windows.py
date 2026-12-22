@@ -13,6 +13,7 @@
         python\\  helper\\  install\\windows\\*.ps1
 
     %LOCALAPPDATA%\\rgbhub\\runtime.json   the running hub (its pid, and since when)
+    %LOCALAPPDATA%\\rgbhub\\hub-to-start   there while the updater has yet to start the hub again
 
 The updater runs with the owner's normal rights. A version that changes the RAM
 helper or the setup scripts is applied except for those. They are noted in
@@ -23,6 +24,7 @@ the log says how.
 Only standard-library modules here; programs are run with `subprocess`.
 """
 
+import contextlib
 import json
 import logging
 import os
@@ -33,7 +35,7 @@ import tomllib
 import zipfile
 from pathlib import Path, PureWindowsPath
 
-from rgbhub.updater import UpdateError, is_sha, konfusion
+from rgbhub.updater import RestartPutOff, UpdateError, is_sha, konfusion
 from rgbhub.updater.stable import refresh_updater_copy
 from rgbhub.updater.store import _safe_parts
 
@@ -43,6 +45,11 @@ TASK = "RGB-Hub"  # the scheduled task that runs launcher.py at sign-in
 CREATE_NO_WINDOW = 0x08000000  # no console window flashing up from pythonw.exe
 OLD_EXIT_WAIT_S = 20  # how long the old hub gets to stop after it was asked to
 NEW_START_WAIT_S = 60  # how long the launcher may take to start the new hub
+ASK_AGAIN_S = 3  # between two tries of something Windows did not do
+HUB_START_S = 600  # a hub writes `started` at most this long after its process began
+ERROR_INVALID_PARAMETER = 87  # OpenProcess: no process has this pid
+STILL_ACTIVE = 259  # GetExitCodeProcess
+SECONDS_1601_TO_1970 = 11_644_473_600
 # What finish-setup.ps1 installs into Program Files: (folder in a version, files).
 PRIVILEGED = (("helper", "*.py"), ("install/windows", "*.ps1"), ("install/windows", "*.py"))
 # ...except the installer, which runs with the owner's rights (as verify_update.py's list).
@@ -73,8 +80,68 @@ def _pid_alive(pid: int) -> bool:
         except PermissionError:
             return True
         return True
-    done = _run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"], timeout=30)
+    return _listed_by_tasklist(pid)
+
+
+def _listed_by_tasklist(pid: int, run=_run) -> bool:
+    """False only when tasklist says so: no answer does not mean the process is gone."""
+    try:
+        done = run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"], timeout=10)
+    except (OSError, subprocess.SubprocessError) as e:
+        log.warning("tasklist does not answer: %s", e)
+        return True
+    if done.returncode != 0 or not ((done.stdout or "") + (done.stderr or "")).strip():
+        return True
     return f'","{pid}",' in (done.stdout or "")
+
+
+def _process_info(pid: int) -> tuple[str, float]:
+    """(program, when it started) of a running process, from the kernel, for when
+    WMI does not answer. ProcessLookupError: there is no such process; another
+    OSError: Windows does not say. The handle it opens can only read this."""
+    if os.name != "nt":
+        raise OSError("not on Windows")
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, wintypes.LPDWORD]
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        wintypes.LPDWORD,
+    ]
+    kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE, *[wintypes.LPFILETIME] * 4]
+
+    # PROCESS_QUERY_LIMITED_INFORMATION
+    handle = kernel32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        error = ctypes.get_last_error()
+        if error == ERROR_INVALID_PARAMETER:
+            raise ProcessLookupError(pid)
+        raise OSError(f"OpenProcess: error {error}")
+    try:
+        code = wintypes.DWORD()
+        size = wintypes.DWORD(32768)
+        path = ctypes.create_unicode_buffer(size.value)
+        created, *others = (wintypes.FILETIME() for _ in range(4))
+        times = [ctypes.byref(t) for t in (created, *others)]
+        if not (
+            kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            and kernel32.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size))
+            and kernel32.GetProcessTimes(handle, *times)
+        ):
+            raise OSError(f"asking about process {pid}: error {ctypes.get_last_error()}")
+    finally:
+        kernel32.CloseHandle(handle)
+    if code.value != STILL_ACTIVE:
+        raise ProcessLookupError(pid)
+    ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime  # 100 ns, since 1601
+    return path.value, ticks / 1e7 - SECONDS_1601_TO_1970
 
 
 def _local_appdata() -> Path:
@@ -151,6 +218,7 @@ class WindowsLayout:
         wheels: Path | None = None,
         pid_alive=_pid_alive,
         is_hub=None,
+        process_info=_process_info,
     ):
         """`wheels`: a folder of wheels to unpack instead of running pip (the
         first install, made from Ubuntu, where Windows' Python cannot run)."""
@@ -163,6 +231,9 @@ class WindowsLayout:
         self._sleep = sleep
         self._pid_alive = pid_alive
         self._is_hub = is_hub or self._process_is_hub
+        self._process_info = process_info
+        self._hub_to_start = self.data / "hub-to-start"  # we ended the hub; it must come back
+        self._took_over = False  # this run restarted the hub: it is not quit by the owner
         self._started_before: float | None = None
         self._left_quit = False
         self._activated: Path | None = None
@@ -194,26 +265,59 @@ class WindowsLayout:
             return None
         return info
 
-    def _process_is_hub(self, pid: int) -> bool:
-        """Is process `pid` a hub started by our launcher, and not a program that
-        got its pid later? False too when Windows does not say."""
+    def _process_is_hub(self, pid: int, started: float) -> bool | None:
+        """Is process `pid` the hub that said it `started` then, and not a program
+        that got its pid later? None: Windows does not say."""
+        for last in (False, True):
+            answer = self._ask_powershell(pid)
+            if answer is not None:
+                return answer
+            if not last:
+                self._sleep(ASK_AGAIN_S)
+        try:
+            exe, began = self._process_info(pid)
+        except ProcessLookupError:
+            return False
+        except OSError as e:
+            log.warning("Windows does not say what process %s is: %s", pid, e)
+            return None
+        if not self._our_python(exe):
+            return False
+        # The hub was process `pid` when it wrote `started`. One that ran then and still
+        # does is the hub; a later one may be the launcher, or a clock that was changed.
+        return True if 0 <= started - began <= HUB_START_S else None
+
+    def _our_python(self, exe: str) -> bool:
+        return PureWindowsPath(exe).parent == PureWindowsPath(str(self.root)) / "python"
+
+    def _ask_powershell(self, pid: int) -> bool | None:
         ask = (
             "[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
-            f"Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' | "
-            "Select-Object ExecutablePath, CommandLine | ConvertTo-Json"
+            "$ErrorActionPreference = 'Stop'; "
+            f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}'; "
+            "if ($p) { $p | Select-Object Name, ExecutablePath, CommandLine | ConvertTo-Json } "
+            "else { 'none' }"
         )
         cmd = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ask]
         try:
             done = self._run(cmd, timeout=30, encoding="utf-8-sig", stdin=subprocess.DEVNULL)
+            if done.returncode != 0:
+                return None
+            if done.stdout.strip() == "none":
+                return False
             info = json.loads(done.stdout)
-            exe, command = info["ExecutablePath"], info["CommandLine"]
+            name, exe, command = info["Name"], info["ExecutablePath"], info["CommandLine"]
         except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+            return None
+        if isinstance(exe, str) and not self._our_python(exe):
             return False
-        if not (isinstance(exe, str) and isinstance(command, str)):
+        if isinstance(exe, str) and isinstance(command, str):
+            # In the launcher's CHILD_CODE; not in the launcher's or the updater's own command.
+            return "rgbhub.__main__" in command
+        # Windows keeps another account's path and command to itself, but not the name.
+        if isinstance(name, str) and name.lower() not in ("python.exe", "pythonw.exe"):
             return False
-        ours = PureWindowsPath(str(self.root)) / "python"
-        # In the launcher's CHILD_CODE; not in the launcher's or the updater's own command.
-        return PureWindowsPath(exe).parent == ours and "rgbhub.__main__" in command
+        return None
 
     def _write_json(self, path: Path, data: dict) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -323,23 +427,51 @@ class WindowsLayout:
         version current.txt names."""
         info = self._hub()
         self._started_before = info["started"] if info else None
-        self._left_quit = info is None
-        if info is None:
+        self._left_quit = info is None and not self._took_over and not self._hub_to_start.exists()
+        if self._left_quit:
             # No runtime.json: the owner quit the hub. Not ours to start again.
             log.info("the hub is not running (the owner quit it); not starting it")
             return
-        pid = info["pid"]
-        running = self._pid_alive(pid) and self._is_hub(pid)
+        running = info is not None and self._known_hub(info)
+        # From here on the hub may be gone because of us: asked to stop, it removes its
+        # runtime.json. Noted in a file too, for a run after one that could not start it.
+        self._took_over = True
+        self._note_hub_to_start()
         if running:
             # Asked, it leaves the Default look and ends with 0, so its launcher ends too.
-            self._run([self._taskkill(), "/PID", str(pid)])
-            running = not self._ended(pid)
+            self._run([self._taskkill(), "/PID", str(info["pid"])])
+            running = not self._ended(info["pid"]) and self._known_hub(info)
         # A launcher still there would start the hub itself, or keep /Run from working.
         self._run(["schtasks", "/End", "/TN", TASK])
-        if running and self._pid_alive(pid) and self._is_hub(pid):
-            log.info("the old hub (pid %s) did not end; stopping it", pid)
-            self._run([self._taskkill(), "/PID", str(pid), "/T", "/F"])
-        self._check(["schtasks", "/Run", "/TN", TASK], "starting the hub")
+        if running and self._known_hub(info):
+            log.info("the old hub (pid %s) did not end; stopping it", info["pid"])
+            self._run([self._taskkill(), "/PID", str(info["pid"]), "/T", "/F"])
+        self._start_hub()
+        with contextlib.suppress(OSError):  # left behind, it does no harm
+            self._hub_to_start.unlink(missing_ok=True)
+
+    def _known_hub(self, info: dict) -> bool:
+        """Is the hub of this runtime.json running? RestartPutOff when Windows does not
+        say: it must not be ended then, and a second one could not start beside it."""
+        answer = self._is_hub(info["pid"], info["started"])
+        if answer is None:
+            raise RestartPutOff(f"Windows does not say whether process {info['pid']} is the hub")
+        return answer
+
+    def _note_hub_to_start(self) -> None:
+        try:
+            self._hub_to_start.touch()
+        except OSError as e:
+            log.warning("could not write %s: %s", self._hub_to_start, e)
+
+    def _start_hub(self) -> None:
+        cmd = ["schtasks", "/Run", "/TN", TASK]
+        try:
+            self._check(cmd, "starting the hub")
+        except (UpdateError, OSError, subprocess.SubprocessError) as e:
+            log.warning("%s; trying once more", e)
+            self._sleep(ASK_AGAIN_S)
+            self._check(cmd, "starting the hub")
 
     @staticmethod
     def _taskkill() -> str:

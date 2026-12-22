@@ -729,6 +729,7 @@ def test_run_ends_with_the_session(tmp_path, monkeypatch):
 
 
 def test_run_gives_way_to_a_hub_already_running(tmp_path, monkeypatch):
+    monkeypatch.setattr(windows, "_sleep", lambda s: pytest.fail("waited"))
     monkeypatch.setattr(windows, "build_all", lambda platform: pytest.fail("built devices"))
     places = places_in(tmp_path)
     places.data.mkdir(parents=True)
@@ -746,6 +747,37 @@ def test_run_gives_way_to_a_hub_already_running(tmp_path, monkeypatch):
     monkeypatch.delenv("KONFUSION_TOOL")
     assert windows.run(places, **args, single_instance=lambda: False) == 0
     assert len(told()) == 1
+
+
+@pytest.fixture
+def no_wait(monkeypatch):
+    """Time for the wait for the mutex: passes only while it sleeps."""
+    now = [0.0]
+    monkeypatch.setattr(windows, "_clock", lambda: now[0])
+    monkeypatch.setattr(windows, "_sleep", lambda s: now.__setitem__(0, now[0] + s))
+    return now
+
+
+def test_run_once_waits_for_the_hub_before_it(tmp_path, monkeypatch, no_wait):
+    """Konfusion ended the launcher and starts it again; our own hub is still stopping."""
+    monkeypatch.setenv("KONFUSION_TOOL", "rgbhub")
+    monkeypatch.setenv(launcher.STOP_WITH_STDIN, "1")
+    monkeypatch.setattr(windows, "when_launcher_ends", lambda stop: None)
+    told = konfusion_client(tmp_path)
+    code, *_rest = run_platform(tmp_path, monkeypatch, single_instance=lambda: no_wait[0] >= 6)
+    assert code == 0 and 6 <= no_wait[0] < 7
+    assert [kind for kind, _text in told()] == ["ok"]
+
+
+def test_run_once_gives_way_after_a_while(tmp_path, monkeypatch, no_wait):
+    monkeypatch.setattr(windows, "build_all", lambda platform: pytest.fail("built devices"))
+    monkeypatch.setenv("KONFUSION_TOOL", "rgbhub")
+    monkeypatch.setenv(launcher.STOP_WITH_STDIN, "1")
+    told = konfusion_client(tmp_path)
+    assert windows.run(places_in(tmp_path), **fakes(), single_instance=lambda: False) == 0
+    assert 15 <= no_wait[0] < 16
+    ((_kind, text),) = told()
+    assert "already running" in text and "outside" not in text
 
 
 def test_run_when_it_is_the_only_hub(tmp_path, monkeypatch):

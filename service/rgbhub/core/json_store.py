@@ -21,6 +21,7 @@ Fits core.interfaces.Settings.
 import json
 import logging
 import os
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,11 @@ VOLATILE = ("status", "focused-app")
 # How long a write waits for another program that is writing the file.
 LOCK_WAIT_S = 2.0
 
+# On Windows a file cannot be replaced while another program reads it, which takes it
+# a moment. Short: the hub's loop stands still meanwhile.
+REPLACE_WAITS_S = (0.01, 0.02, 0.04)
+_sleep = time.sleep
+
 
 def write_file(path: Path, text: str, sync: bool = False) -> None:
     """Replace `path` in one step, so nobody ever reads a half-written file.
@@ -50,6 +56,12 @@ def write_file(path: Path, text: str, sync: bool = False) -> None:
         if sync:
             file.flush()
             os.fsync(file.fileno())
+    for wait_s in REPLACE_WAITS_S:
+        try:
+            os.replace(temporary, path)
+            return
+        except PermissionError:
+            _sleep(wait_s)
     os.replace(temporary, path)
 
 

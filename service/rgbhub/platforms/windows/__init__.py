@@ -64,6 +64,7 @@ VM_MARKERS = ("qemu", "virtual")  # in Win32_ComputerSystem's manufacturer or mo
 CREATE_NO_WINDOW = 0x08000000  # a console program started from pythonw.exe shows no window
 MUTEX_NAME = "Local\\RGBHub"  # one hub per signed-in session
 ERROR_ALREADY_EXISTS = 183
+CLAIM_WAIT_S = 15.0  # with `launcher.py --once`: how long the hub before this one may take to stop
 EXIT_WAIT_S = 5.0  # how long leftover threads may hold the process open after a stop
 
 
@@ -180,6 +181,7 @@ def write_runtime_file(path: Path, pid: int, now: Callable[[], float] = time.tim
 
 # --- one hub at a time -----------------------------------------------------------------
 
+_clock, _sleep = time.monotonic, time.sleep
 _instance = None  # our mutex, held for the life of the process
 
 
@@ -191,8 +193,12 @@ def _create_mutex(name: str) -> tuple[object, int]:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateMutexW.restype = wintypes.HANDLE
     kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     handle = kernel32.CreateMutexW(None, False, name)
-    return handle, ctypes.get_last_error()
+    error = ctypes.get_last_error()
+    if handle and error == ERROR_ALREADY_EXISTS:
+        kernel32.CloseHandle(handle)  # it would keep the other hub's mutex alive after that hub
+    return handle, error
 
 
 def claim_single_instance(create: Callable[[str], tuple[object, int]] | None = None) -> bool:
@@ -214,6 +220,16 @@ def claim_single_instance(create: Callable[[str], tuple[object, int]] | None = N
     if error == ERROR_ALREADY_EXISTS:
         return False
     _instance = handle
+    return True
+
+
+def _claim_in_time(claim: Callable[[], bool], wait_s: float) -> bool:
+    """Whether `claim` succeeds within `wait_s`."""
+    deadline = _clock() + wait_s
+    while not claim():
+        if _clock() >= deadline:
+            return False
+        _sleep(0.5)
     return True
 
 
@@ -338,10 +354,14 @@ def run(
 ) -> int:
     """Run the hub until it is asked to stop or the owner signs out. Returns 0.
     The arguments after `places` are for tests."""
-    if not single_instance():
+    once = bool(os.environ.pop(STOP_WITH_STDIN, None))
+    # Started again right after its launcher was ended, `--once` finds its own last hub
+    # still leaving the Default look.
+    if not _claim_in_time(single_instance, CLAIM_WAIT_S if once else 0):
         log.info("RGB-Hub is running already; this one stops")
         if os.environ.get("KONFUSION_TOOL"):  # else Konfusion's may be the one running
-            tell_konfusion(places, "problem", "RGB Hub is already running outside Konfusion")
+            where = "" if once else " outside Konfusion"
+            tell_konfusion(places, "problem", f"RGB Hub is already running{where}")
         return EXIT_QUIT
     if hid_bus is None:
         from .hid import HidapiBus
@@ -418,7 +438,7 @@ def run(
         session.start()
         cleanup.callback(session.stop)
 
-        if os.environ.pop(STOP_WITH_STDIN, None):
+        if once:
             when_launcher_ends(runtime.stop)
         log.info("RGB-Hub running (Windows)")
         tell_konfusion(places, "ok", "Lights running")

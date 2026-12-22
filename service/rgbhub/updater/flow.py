@@ -9,7 +9,7 @@ or a pending activation that never finished (power cut, crash), goes back first.
 
 import logging
 
-from rgbhub.updater import UpdateError, is_sha, short
+from rgbhub.updater import RestartPutOff, UpdateError, is_sha, short
 
 log = logging.getLogger("rgbhub.updater")
 
@@ -57,16 +57,20 @@ def _notify(layout, text: str) -> None:
 def _roll_back(store, layout, bad: str, target: str) -> str:
     """Mark `bad` bad and switch back to `target`; the owner is told either way."""
     store.mark_bad(bad)
+    text = (
+        f"RGB-Hub update {short(bad)} didn't start, and going back to "
+        f"{short(target)} failed too; see the log"
+    )
     try:
         layout.activate(store.version_dir(target))
+        text = (
+            f"RGB-Hub update {short(bad)} didn't start; went back to {short(target)}, "
+            "but the hub could not be started; see the log"
+        )
         layout.restart_hub()
     except Exception as e:
         # Pending stays recorded, so the next run tries going back again.
         log.warning("going back to %s failed: %s", short(target), e)
-        text = (
-            f"RGB-Hub update {short(bad)} didn't start, and going back to "
-            f"{short(target)} failed too; see the log"
-        )
         log.warning(text)
         _notify(layout, text)
         return "failed"
@@ -87,6 +91,9 @@ def _recover(store, layout, current: str | None) -> str | None:
     state = store.load()
     pending = state["pending"]
     if pending is not None and pending["sha"] != current:
+        if pending["from"] == current and pending["sha"] in state["bad"]:
+            log.warning("going back to %s was not finished", short(current))
+            return _roll_back(store, layout, pending["sha"], current)
         store.clear_pending()  # died before the switch: nothing was activated
         pending = None
     if current is None:
@@ -158,6 +165,12 @@ def _update_once(gh, store, layout, health_wait_s: int) -> str:
         layout.activate(new)
         layout.restart_hub()
         healthy = layout.hub_healthy(health_wait_s)
+    except RestartPutOff as e:  # the old hub runs on; the next run tries this version again
+        layout.activate(old)
+        store.clear_pending()
+        store.remove_version(latest)
+        log.warning("update to %s put off: %s", short(latest), e)
+        return "failed"
     except Exception as e:  # anything going wrong while switching means: go back
         log.warning("switching to %s failed: %s", short(latest), e)
         healthy = False

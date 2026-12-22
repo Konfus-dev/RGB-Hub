@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 from rgbhub.core.settings_schema import DEFAULTS
-from rgbhub.updater import UpdateError
+from rgbhub.updater import RestartPutOff, UpdateError
 from rgbhub.updater import install as install_mod
 from rgbhub.updater.layouts import windows as win_layout
 from rgbhub.updater.layouts.windows import WindowsLayout, unpack_wheels, windows_requirements
@@ -244,7 +244,7 @@ def layout(tmp_path, **kw):
     kw.setdefault("run", FakeRun())
     kw.setdefault("sleep", lambda s: None)
     kw.setdefault("pid_alive", lambda pid: True)
-    kw.setdefault("is_hub", lambda pid: True)
+    kw.setdefault("is_hub", lambda pid, started: True)
     return WindowsLayout(
         root, program_files=tmp_path / "Program Files" / "RGB-Hub", data=tmp_path / "rgbhub", **kw
     )
@@ -453,7 +453,7 @@ def test_windows_layout_restart_never_ends_another_program(tmp_path):
     """A hub that died left its runtime.json, and Windows gave its pid away."""
     run = FakeRun()
     sleeps = []
-    lay = layout(tmp_path, run=run, sleep=sleeps.append, is_hub=lambda pid: False)
+    lay = layout(tmp_path, run=run, sleep=sleeps.append, is_hub=lambda *a: False)
     write_runtime(lay.data, pid=100)
     lay.restart_hub()
     assert [c[:2] for c in run.calls] == [["schtasks", "/End"], ["schtasks", "/Run"]]
@@ -462,6 +462,15 @@ def test_windows_layout_restart_never_ends_another_program(tmp_path):
 
 ROOT = "C:\\Users\\me\\AppData\\Local\\Programs\\RGB-Hub"
 PYTHONW = ROOT + "\\python\\pythonw.exe"
+
+
+def process(exe, command, name="pythonw.exe"):
+    """What the updater's PowerShell question prints."""
+    return json.dumps({"Name": name, "ExecutablePath": exe, "CommandLine": command})
+
+
+def no_kernel_answer(pid):
+    raise OSError("access denied")
 
 
 @pytest.mark.parametrize(
@@ -473,7 +482,6 @@ PYTHONW = ROOT + "\\python\\pythonw.exe"
         (PYTHONW, f'"{PYTHONW}" "{ROOT}\\launcher.py"', False),
         (PYTHONW, f'"{PYTHONW}" -I "{ROOT}\\updater\\run.py" --platform windows --once', False),
         ("C:\\Windows\\notepad.exe", "notepad.exe rgbhub.__main__", False),
-        (None, None, False),
     ],
 )
 def test_windows_layout_recognises_the_hubs_process(exe, command, is_hub):
@@ -482,19 +490,176 @@ def test_windows_layout_recognises_the_hubs_process(exe, command, is_hub):
 
         parts = launcher.child_command(PYTHONW, ["service", "site-packages"], launcher.HUB_ARGS)
         command = subprocess.list2cmdline(parts)
-    run = FakeRun(stdout=json.dumps({"ExecutablePath": exe, "CommandLine": command}))
-    assert WindowsLayout(Path(ROOT), run=run)._is_hub(100) is is_hub
-    assert "ProcessId=100" in run.calls[0][-1]
+    run = FakeRun(stdout=process(exe, command))
+    lay = WindowsLayout(Path(ROOT), run=run, process_info=pytest.fail)
+    assert lay._is_hub(100, 1.0) is is_hub
+    assert len(run.calls) == 1 and "ProcessId=100" in run.calls[0][-1]
 
 
-def test_windows_layout_takes_no_answer_for_not_the_hub():
-    assert not WindowsLayout(Path(ROOT), run=FakeRun(stdout=""))._is_hub(100)  # no such process
-    assert not WindowsLayout(Path(ROOT), run=FakeRun(returncode=1))._is_hub(100)
+def test_windows_layout_knows_a_pid_nobody_has():
+    run = FakeRun(stdout="none\n")
+    lay = WindowsLayout(Path(ROOT), run=run, process_info=pytest.fail)
+    assert lay._is_hub(100, 1.0) is False
 
-    def broken(cmd, **kw):
-        raise subprocess.TimeoutExpired(cmd, 30)
 
-    assert not WindowsLayout(Path(ROOT), run=broken)._is_hub(100)
+def test_windows_layout_another_accounts_program_is_not_the_hub():
+    """Windows names it but keeps its path and command to itself."""
+    run = FakeRun(stdout=process(None, None, name="svchost.exe"))
+    lay = WindowsLayout(Path(ROOT), run=run, process_info=pytest.fail)
+    assert lay._is_hub(100, 1.0) is False
+
+
+def timed_out(cmd, **kw):
+    raise subprocess.TimeoutExpired(cmd, 30)
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        FakeRun(stdout=""),
+        FakeRun(returncode=1, stdout="none"),
+        FakeRun(stdout="odd"),
+        FakeRun(stdout="[]"),
+        FakeRun(stdout=process(None, None)),  # a Python, but whose?
+        FakeRun(stdout=process(PYTHONW, None)),
+        timed_out,
+    ],
+)
+def test_windows_layout_no_answer_is_not_taken_for_no(tmp_path, run):
+    asked, sleeps = [], []
+
+    def counted(cmd, **kw):
+        asked.append(cmd)
+        return run(cmd, **kw)
+
+    def is_hub(process_info):
+        lay = WindowsLayout(Path(ROOT), run=counted, sleep=sleeps.append, process_info=process_info)
+        return lay._is_hub(100, 1000.0)
+
+    assert is_hub(no_kernel_answer) is None
+    assert len(asked) == 2 and len(sleeps) == 1  # asked again before giving up
+    # Then without WMI: the program's path, and that it ran when the hub said it had started.
+    assert is_hub(lambda pid: (PYTHONW.upper(), 995.0)) is True
+    assert is_hub(lambda pid: ("C:\\Windows\\notepad.exe", 995.0)) is False
+    # Our Python, but begun later: perhaps the launcher or the updater with the hub's old pid.
+    assert is_hub(lambda pid: (PYTHONW, 1500.0)) is None
+    # Much earlier: the clock was changed, or not the hub.
+    assert is_hub(lambda pid: (PYTHONW, -9000.0)) is None
+
+    def gone(pid):
+        raise ProcessLookupError(pid)
+
+    assert is_hub(gone) is False
+
+
+def test_windows_layout_answers_come_from_the_second_try():
+    answers = ["", "none"]
+    lay = WindowsLayout(
+        Path(ROOT),
+        run=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, answers.pop(0), ""),
+        sleep=lambda s: None,
+        process_info=pytest.fail,
+    )
+    assert lay._is_hub(100, 1.0) is False
+
+
+def test_windows_layout_restart_leaves_a_hub_it_cannot_tell_alone(tmp_path):
+    run = FakeRun()
+    lay = layout(tmp_path, run=run, is_hub=lambda *a: None)
+    write_runtime(lay.data, pid=100)
+    with pytest.raises(RestartPutOff, match="100"):
+        lay.restart_hub()
+    assert run.calls == []  # neither the hub nor its launcher
+
+
+def test_windows_layout_restart_never_forces_what_it_no_longer_knows(tmp_path):
+    """The hub was asked to end and did not; now Windows does not say what it is."""
+    run = FakeRun()
+    answers = [True, None]
+    lay = layout(tmp_path, run=run, is_hub=lambda *a: answers.pop(0))
+    write_runtime(lay.data, pid=100)
+    with pytest.raises(RestartPutOff):
+        lay.restart_hub()
+    (ask,) = run.calls
+    assert ask[1:] == ["/PID", "100"]  # asked only; its launcher is still there
+
+
+@pytest.mark.parametrize(
+    "code, stdout, stderr, alive",
+    [
+        (0, '"pythonw.exe","100","Console","1","9 K"\n', "", True),
+        (0, "INFO: No tasks are running which match the specified criteria.\n", "", False),
+        (0, "", "INFO: No tasks are running which match the specified criteria.\n", False),
+        (1, "", "ERROR: The RPC server is unavailable.\n", True),
+        (0, "", "", True),
+        (None, "", "", True),
+    ],
+)
+def test_windows_layout_only_a_clear_answer_means_the_process_is_gone(code, stdout, stderr, alive):
+    def run(cmd, **kw):
+        if code is None:
+            timed_out(cmd)
+        return subprocess.CompletedProcess(cmd, code, stdout, stderr)
+
+    assert win_layout._listed_by_tasklist(100, run) is alive
+
+
+class FakeKernel32:
+    """One process, 100, begun at 2026-01-01 00:00 UTC."""
+
+    def __init__(self, exit_code=259, error=0):
+        self.exit_code, self.error = exit_code, error
+        self.open = 0
+        for name in ("OpenProcess", "GetExitCodeProcess", "QueryFullProcessImageNameW"):
+            setattr(self, name, self.function(getattr(self, "_" + name)))
+        self.GetProcessTimes = self.function(self._GetProcessTimes)
+        self.CloseHandle = self.function(self._CloseHandle)
+
+    @staticmethod
+    def function(call):  # argtypes and restype can be set on it
+        return lambda *args: call(*args)
+
+    def _OpenProcess(self, access, inherit, pid):
+        assert pid == 100
+        self.open += not self.error
+        return None if self.error else 7
+
+    def _GetExitCodeProcess(self, handle, code):
+        code._obj.value = self.exit_code
+        return 1
+
+    def _QueryFullProcessImageNameW(self, handle, flags, path, size):
+        path.value = PYTHONW
+        return 1
+
+    def _GetProcessTimes(self, handle, created, *others):
+        ticks = 134_116_992_000_000_000
+        created._obj.dwHighDateTime, created._obj.dwLowDateTime = ticks >> 32, ticks & 0xFFFFFFFF
+        return 1
+
+    def _CloseHandle(self, handle):
+        self.open -= 1
+
+
+def test_windows_layout_asks_the_kernel_about_a_process(monkeypatch):
+    def ask(kernel32):
+        monkeypatch.setattr("ctypes.WinDLL", lambda name, **kw: kernel32, raising=False)
+        monkeypatch.setattr("ctypes.get_last_error", lambda: kernel32.error, raising=False)
+        with monkeypatch.context() as patch:
+            patch.setattr(win_layout.os, "name", "nt")
+            try:
+                return win_layout._process_info(100)
+            finally:
+                assert kernel32.open == 0
+
+    assert ask(FakeKernel32()) == (PYTHONW, 1767225600.0)
+    with pytest.raises(ProcessLookupError):
+        ask(FakeKernel32(exit_code=0))
+    with pytest.raises(ProcessLookupError):
+        ask(FakeKernel32(error=87))  # ERROR_INVALID_PARAMETER: nobody has this pid
+    with pytest.raises(OSError, match="error 5") as denied:
+        ask(FakeKernel32(error=5))
+    assert not isinstance(denied.value, ProcessLookupError)
 
 
 def test_windows_layout_never_busy_or_paused(tmp_path):

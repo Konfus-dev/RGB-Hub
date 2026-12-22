@@ -46,11 +46,13 @@ FORBIDDEN = [
 
 # ctypes reaches any C function, so it is allowed only where Windows' own desktop
 # functions are called (the focused window, icons, wallpaper, session), and
-# only into the DLLs in WINDOWS_DLLS below (none of which reaches a bus).
+# only into the DLLs in WINDOWS_DLLS below (none of which reaches a bus). The updater
+# asks kernel32 what a process is; test_the_updater_only_asks_about_a_process pins that.
+WINDOWS_UPDATER = "service/rgbhub/updater/layouts/windows.py"
 CTYPES_FILES = {
     f"service/rgbhub/platforms/windows/{name}.py"
     for name in ("focus", "icons", "wallpaper", "session", "__init__")
-}
+} | {WINDOWS_UPDATER}
 WINDOWS_DLLS = {
     "user32", "kernel32", "shell32", "gdi32", "ole32", "combase", "dwmapi", "advapi32",
 }  # fmt: skip
@@ -200,6 +202,26 @@ def test_ctypes_only_in_the_windows_desktop_files():
     using = {name for name, text in FILES if IMPORTS_CTYPES.search(text)}
     assert using <= CTYPES_FILES, sorted(using - CTYPES_FILES)
     assert "service/rgbhub/platforms/windows/focus.py" in using  # the scan sees them
+
+
+def test_the_updater_only_asks_about_a_process():
+    """Its ctypes: five kernel32 functions that read what a process is, no more."""
+    text = dict(FILES)[WINDOWS_UPDATER]
+    assert re.findall(r"^.*\bimport\b.*ctypes.*$|^.*ctypes.*\bimport\b.*$", text, re.MULTILINE) == [
+        "    import ctypes",
+        "    from ctypes import wintypes",
+    ]
+    assert set(re.findall(r"\bctypes\.(\w+)", text)) == {
+        "WinDLL", "get_last_error", "byref", "create_unicode_buffer",
+    }  # fmt: skip
+    assert text.count("ctypes.WinDLL(") == 1
+    assert 'kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)' in text
+    assert set(re.findall(r"\bkernel32\b(?!\")(?!\s*=)(\S\w*)", text)) == {
+        ".OpenProcess", ".GetExitCodeProcess", ".QueryFullProcessImageNameW",
+        ".GetProcessTimes", ".CloseHandle",
+    }  # fmt: skip
+    # PROCESS_QUERY_LIMITED_INFORMATION: such a handle can change nothing.
+    assert re.findall(r"kernel32\.OpenProcess\((.*)\)", text) == ["0x1000, False, pid"]
 
 
 def _dll_name(match: re.Match) -> str:
@@ -359,8 +381,7 @@ ALLOWED_PROGRAMS = {
     "install/enable-gnome-extension.py": "gsettings get/set org.gnome.shell (installer)",
     "helper/rgbhub_ram_helper_windows.py": "Windows PowerShell: HP's BIOS WMI method, no bus",
     "service/rgbhub/platforms/windows/__init__.py": (
-        "PowerShell Get-CimInstance Win32_ComputerSystem (VM check), icacls on runtime.json, "
-        "Edge for the settings page, the installed approve-privileged.ps1 (UAC prompt)"
+        "PowerShell Get-CimInstance Win32_ComputerSystem (VM check)"
     ),
     "service/rgbhub/platforms/windows/launcher.py": "the hub itself, in a child Python",
     "service/rgbhub/updater/layouts/gnome.py": (
@@ -370,7 +391,8 @@ ALLOWED_PROGRAMS = {
     "service/rgbhub/updater/layouts/batocera.py": "updater (Batocera): a version's self-check",
     "service/rgbhub/updater/layouts/windows.py": (
         "updater (Windows): pip from pip.whl for a version, its self-check (launcher.py), "
-        "schtasks /End and /Run of the hub's task, tasklist (is the hub running)"
+        "schtasks /End and /Run of the hub's task, tasklist (is the hub running), PowerShell "
+        "Get-CimInstance Win32_Process (is it the hub), taskkill (ends the hub)"
     ),
     "service/rgbhub/updater/stable.py": "updater: its own new copy, once, with --check",
 }
@@ -415,6 +437,23 @@ def test_the_update_layouts_start_programs_in_one_place():
         assert re.findall(r"\bsubprocess\.\w+\(", text) == ["subprocess.run("], name
         assert "return subprocess.run(cmd, check=False, **kw)" in text
         assert "shell=True" not in text
+
+
+def test_the_windows_updater_asks_powershell_one_question():
+    text = dict(FILES)[WINDOWS_UPDATER]
+    assert text.count("powershell.exe") == 1 and text.count("Get-CimInstance") == 1
+    assert '["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ask]' in text
+    assert (
+        """        ask = (
+            "[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
+            "$ErrorActionPreference = 'Stop'; "
+            f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}'; "
+            "if ($p) { $p | Select-Object Name, ExecutablePath, CommandLine | ConvertTo-Json } "
+            "else { 'none' }"
+        )
+"""
+        in text
+    )
 
 
 def test_the_stable_updater_copy_only_runs_itself():

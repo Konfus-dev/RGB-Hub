@@ -21,6 +21,11 @@ class UpdateError(Exception):
         self.status = status
 
 
+class RestartPutOff(UpdateError):
+    """The hub was left as it is, because a restart was not safe just now. The
+    new version is not to blame."""
+
+
 def is_sha(value: object) -> bool:
     """A full commit id: exactly 40 lowercase hex characters."""
     return isinstance(value, str) and _SHA.fullmatch(value) is not None

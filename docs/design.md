@@ -314,6 +314,7 @@ it switches everything back on.
   With `launcher.py --once` it does not: it runs the hub once and passes its
   exit code on, for Konfusion, which restarts it itself. Konfusion can only end
   the launcher, so the hub holds a pipe to it and stops when that closes.
+  Started again at once, it waits up to 15 seconds for the hub before it.
   Inside the WinBridge virtual machine, which boots this same Windows, none of
   it starts: the lights belong to the real PC.
 - A settings file that cannot be read (half-saved, or with a typo) changes
@@ -384,6 +385,9 @@ touched by it.
   updater switches back to the previous version, remembers the bad commit
   and skips it until `main` moves on. It says so in its log and with a
   notification (on Windows only where Konfusion is installed).
+  If the old version's hub cannot be started either, it says that instead,
+  and the next run tries again. Where Windows does not say whether a process
+  is the hub, the updater leaves it running and puts the update off.
 - **When.** At once on Ubuntu and Windows (the lights show the Default look
   for a moment while the hub restarts). On Batocera only when no game is
   running.
