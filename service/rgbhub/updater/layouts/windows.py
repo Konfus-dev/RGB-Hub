@@ -24,7 +24,6 @@ the log says how.
 Only standard-library modules here; programs are run with `subprocess`.
 """
 
-import contextlib
 import json
 import logging
 import os
@@ -328,6 +327,34 @@ class WindowsLayout:
     def paused(self) -> bool:
         return False
 
+    def look_for_hub(self) -> None:
+        """A hub that came back by itself needs no start any more: should the owner
+        quit it later, it stays quit."""
+        if self._hub_to_start.exists():
+            self.hub_is_back()
+
+    def hub_is_back(self) -> bool:
+        """Does a hub run that started after the updater last ended one (else: after the
+        last switch), so that it is the active version's? (At sign-in, or by Konfusion.)
+        Then nobody has to start it."""
+        info = self._hub()
+        since = self._hub_to_start if self._hub_to_start.exists() else self.current_txt
+        try:
+            if info is None or info["started"] <= since.stat().st_mtime:
+                return False
+        except OSError:
+            return False
+        if self._is_hub(info["pid"], info["started"]) is not True:
+            return False
+        self._forget_hub_to_start()
+        return True
+
+    def _forget_hub_to_start(self) -> None:
+        try:
+            self._hub_to_start.unlink(missing_ok=True)
+        except OSError as e:
+            log.warning("could not remove %s: %s", self._hub_to_start, e)
+
     # ---- Layout -----------------------------------------------------------------
 
     def prepare(self, version: Path) -> None:
@@ -432,6 +459,8 @@ class WindowsLayout:
             # No runtime.json: the owner quit the hub. Not ours to start again.
             log.info("the hub is not running (the owner quit it); not starting it")
             return
+        if self._took_over:
+            self._note_hub_to_start()  # going back: also when the next line raises
         running = info is not None and self._known_hub(info)
         # From here on the hub may be gone because of us: asked to stop, it removes its
         # runtime.json. Noted in a file too, for a run after one that could not start it.
@@ -447,8 +476,7 @@ class WindowsLayout:
             log.info("the old hub (pid %s) did not end; stopping it", info["pid"])
             self._run([self._taskkill(), "/PID", str(info["pid"]), "/T", "/F"])
         self._start_hub()
-        with contextlib.suppress(OSError):  # left behind, it does no harm
-            self._hub_to_start.unlink(missing_ok=True)
+        self._forget_hub_to_start()
 
     def _known_hub(self, info: dict) -> bool:
         """Is the hub of this runtime.json running? RestartPutOff when Windows does not

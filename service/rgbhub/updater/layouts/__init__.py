@@ -8,7 +8,10 @@ Each system has a module here (`gnome`, `batocera`, `windows`) providing:
 
 The updater core (`flow.update_once`) only talks to the `Layout` below. A
 layout may also have `paused() -> bool`; while it returns True, `update_once`
-does nothing at all (Ubuntu: `install-user.sh --dev`).
+does nothing at all (Ubuntu: `install-user.sh --dev`). Where the system does not
+start the hub by itself (Windows), it also has `hub_is_back() -> bool`: the hub
+that could not be started when going back runs by now; and `look_for_hub()`,
+called in each run: forget that a hub has to be started if it runs by now.
 """
 
 from pathlib import Path

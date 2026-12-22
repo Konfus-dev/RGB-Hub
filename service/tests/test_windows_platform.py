@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -594,6 +595,16 @@ def fakes():
     }
 
 
+SESSION_S = 10  # how long run() may take to start its session
+
+
+def wait_for(condition, seconds=30):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, "waited too long"
+        time.sleep(0.05)
+
+
 def close_from_outside(s, _places):
     s.runtime.call_soon(s.on_quit)  # WM_CLOSE from taskkill, via SessionWatcher
 
@@ -606,21 +617,26 @@ def run_platform(tmp_path, monkeypatch, act=close_from_outside, **extra):
     monkeypatch.setattr(windows, "build_all", lambda platform: [device])
     places = places_in(tmp_path)
 
+    args = {**fakes(), **extra}
+    failed = []
+
     def drive():
-        for _ in range(200):
-            if FakeSession.instances and FakeSession.instances[0].started:
-                break
-            threading.Event().wait(0.02)
         try:
+            wait_for(lambda: FakeSession.instances and FakeSession.instances[0].started, SESSION_S)
             act(FakeSession.instances[0], places)
-        finally:  # a failed check must not leave the hub running
             with contextlib.suppress(RuntimeError):  # it has stopped
                 close_from_outside(FakeSession.instances[0], places)
+        except BaseException as error:  # pytest.fail's too
+            failed.append(error)
+        finally:  # whatever failed must not leave the hub running
+            args["runtime"].stop()
 
     driver = threading.Thread(target=drive, daemon=True)
     driver.start()
-    code = windows.run(places, **{**fakes(), **extra})
-    driver.join(5)
+    code = windows.run(places, **args)
+    driver.join(SESSION_S + 5)
+    if failed:
+        raise failed[0]
     return code, places, device
 
 
@@ -878,11 +894,13 @@ def test_run_logs_how_to_approve_an_update_that_waits(tmp_path, monkeypatch, cap
 # --- a real start: launcher and hub as processes, with fakes for the devices ----------------
 
 
+OLD_LAUNCHER = Path(__file__).with_name("data") / "launcher_847df54.py"
+
+
 def load_old_launcher():
     """<root>\\launcher.py as it is on PCs that had the tray version: an update does
     not replace it. The file is a verbatim copy."""
-    path = Path(__file__).with_name("data") / "launcher_847df54.py"
-    spec = importlib.util.spec_from_file_location("old_launcher", path)
+    spec = importlib.util.spec_from_file_location("old_launcher", OLD_LAUNCHER)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -904,58 +922,63 @@ def installed(tmp_path, monkeypatch):
     return root, version, places_in(tmp_path)
 
 
-def wait_for(condition, seconds=30):
-    deadline = time.monotonic() + seconds
-    while not condition():
-        assert time.monotonic() < deadline, "waited too long"
-        time.sleep(0.05)
+@contextlib.contextmanager
+def launched(*command):
+    """A process of its own, with a time limit on whatever waits for it. It and
+    all it started (the stub hub) are gone afterwards, however the test ends."""
+    process = subprocess.Popen(
+        [sys.executable, *map(str, command)],
+        stdin=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        yield process
+    finally:
+        with contextlib.suppress(ProcessLookupError):  # none is left
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait(5)
+
+
+# Runs the old launcher's loop until it would start the hub a second time.
+UNTIL_SECOND_START = """
+import pathlib, runpy, sys
+old = runpy.run_path(sys.argv[1])
+def sleep(seconds): sys.exit(42)
+old["supervise"](pathlib.Path(sys.argv[2]), old["run_child"], python=sys.executable, sleep=sleep)
+"""
 
 
 def test_new_version_checks_and_starts_under_the_old_launcher(installed):
     root, version, places = installed
-    old = load_old_launcher()
-    assert old.main(["--root", str(root), "--self-check", version]) == 0  # asked before activating
+    with launched(OLD_LAUNCHER, "--root", root, "--self-check", version) as check:
+        assert check.wait(60) == 0  # asked before activating
 
-    class Enough(Exception):
-        pass
-
-    def no_second_start(_seconds):
-        raise Enough
-
-    seen = {}
-
-    def end_it():
+    with launched("-c", UNTIL_SECOND_START, OLD_LAUNCHER, root) as process:
         wait_for(places.runtime_file.exists)
         wait_for(lambda: "RGB-Hub running" in places.log_file.read_text())
         time.sleep(1)  # an unread or closed stdin must not stop it
-        seen.update(json.loads(places.runtime_file.read_text()))
-        os.kill(seen["pid"], 9)
-
-    ender = threading.Thread(target=end_it, daemon=True)
-    ender.start()
-    with pytest.raises(Enough):  # it ran until it was ended, then would be started again
-        old.supervise(root, old.run_child, python=sys.executable, sleep=no_second_start)
-    ender.join(5)
-    assert old_updater_accepts(seen)
+        info = json.loads(places.runtime_file.read_text())
+        assert process.poll() is None
+        os.kill(info["pid"], signal.SIGKILL)
+        assert process.wait(30) == 42  # it ran until it was ended, then would be started again
+    assert old_updater_accepts(info)
 
 
 def test_launcher_once_takes_the_hub_with_it(installed):
     """Konfusion ends only the process it started. A hub left behind would keep
     the next one from starting."""
     root, _version, places = installed
-    command = [sys.executable, str(Path(launcher.__file__)), "--root", str(root), "--once"]
-    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
+    with launched(launcher.__file__, "--root", root, "--once") as process:
         wait_for(places.runtime_file.exists)
         pid = json.loads(places.runtime_file.read_text())["pid"]
         time.sleep(1)
         assert process.poll() is None and places.runtime_file.exists()  # it stays
-    finally:
         process.kill()
         process.wait(5)
-    wait_for(lambda: not places.runtime_file.exists())
-    assert json.loads(places.status_file.read_text()) == {}  # it stopped properly
-    wait_for(lambda: not Path(f"/proc/{pid}").exists())
+        wait_for(lambda: not places.runtime_file.exists())
+        assert json.loads(places.status_file.read_text()) == {}  # it stopped properly
+        wait_for(lambda: not Path(f"/proc/{pid}").exists())
 
 
 # --- one hub at a time, missed sleeps ------------------------------------------------------

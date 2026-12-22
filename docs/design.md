@@ -386,7 +386,8 @@ touched by it.
   and skips it until `main` moves on. It says so in its log and with a
   notification (on Windows only where Konfusion is installed).
   If the old version's hub cannot be started either, it says that instead,
-  and the next run tries again. Where Windows does not say whether a process
+  once. On Windows the next runs try again, unless the hub runs by then, and
+  newer versions are still installed; elsewhere the system starts it. Where Windows does not say whether a process
   is the hub, the updater leaves it running and puts the update off.
 - **When.** At once on Ubuntu and Windows (the lights show the Default look
   for a moment while the hub restarts). On Batocera only when no game is

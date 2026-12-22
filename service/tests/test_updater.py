@@ -10,6 +10,7 @@ import os
 import stat
 import subprocess
 import sys
+import time
 import urllib.error
 import zipfile
 from pathlib import Path
@@ -309,19 +310,37 @@ def test_rollback_raising_still_notifies(store, caplog):
     assert layout.current == OLD and not store.version_dir(NEW).exists()
 
 
-def test_going_back_is_finished_by_the_next_run(store):
-    """The old version is active again, but its hub was not started."""
+def test_failed_restart_while_going_back_is_not_repeated_on_other_systems(store):
+    """systemd and Batocera's keeper start the hub themselves; the next run
+    must not restart one that may be running well by then."""
 
     class Stuck(FakeLayout):
         def restart_hub(self):
-            raise OSError("no scheduler")
+            self.calls.append(("restart",))
+            raise OSError("no systemd")
 
     layout = Stuck(healthy=False)
     assert update_once(FakeGitHub(), store, layout, 0) == "failed"
     assert layout.current == OLD and "could not be started" in layout.notes[0]
-    layout = FakeLayout(current=OLD)
-    assert update_once(FakeGitHub(), store, layout, 0) == "rolled-back"
-    assert ("restart",) in layout.calls and store.load()["pending"] is None
+    before = list(layout.calls)
+    assert update_once(FakeGitHub(), store, layout, 0) == "bad-commit"
+    assert layout.calls == before and len(layout.notes) == 1
+    assert store.load()["pending"] is None
+
+
+def test_going_back_that_keeps_failing_is_told_once(store, caplog):
+    class Stuck(FakeLayout):
+        def activate(self, version):
+            if version.name == OLD:
+                raise OSError("disk gone")
+            super().activate(version)
+
+    layout = Stuck(healthy=False)
+    for _ in range(3):
+        caplog.clear()
+        assert update_once(FakeGitHub(), store, layout, 0) == "failed"
+        assert "disk gone" in caplog.text  # the log has it every time
+    assert len(layout.notes) == 1
 
 
 def test_died_between_activate_and_health_check_rolls_back(store):
@@ -697,6 +716,7 @@ class FakeWindows:
 
     def __init__(self, tmp_path, monkeypatch, is_hub=True, run_codes=(), new_works=True):
         self.commands, self.notes = [], []
+        self.pids = 100
         self.alive = {100}
         self.run_codes = list(run_codes)  # of `schtasks /Run`; 0 once used up
         self.new_works = new_works
@@ -738,13 +758,27 @@ class FakeWindows:
             if cmd[1] == "/Run":
                 code = self.run_codes.pop(0) if self.run_codes else 0
                 if code == 0 and (self.new_works or self.layout.current_commit() == OLD):
-                    self.alive = {200 + len(self.commands)}
-                    write_runtime(self.layout.data, pid=self.hub, started=float(self.hub))
+                    self.start_hub(time.time() - 1)
         return subprocess.CompletedProcess(cmd, code, "", "")
 
-    def update(self):
+    def start_hub(self, started=None):
+        """Without `started`: later, at sign-in or by Konfusion."""
+        self.pids += 1
+        self.alive = {self.pids}
+        write_runtime(self.layout.data, pid=self.pids, started=started or time.time() + 1)
+
+    def quit_hub(self):
+        self.alive.clear()
+        (self.layout.data / "runtime.json").unlink()
+
+    @property
+    def marked(self):
+        return (self.layout.data / "hub-to-start").exists()
+
+    def update(self, latest=NEW):
         self.new_layout()
-        return update_once(FakeGitHub(), self.store, self.layout, 0)
+        self.commands.clear()
+        return update_once(FakeGitHub(latest), self.store, self.layout, 0)
 
 
 def test_windows_update_tries_a_failed_start_again(tmp_path, monkeypatch):
@@ -775,11 +809,97 @@ def test_windows_says_when_the_hub_cannot_be_started(tmp_path, monkeypatch):
     (note,) = pc.notes
     assert "went back to" in note and "could not be started" in note
     # The next run, which knows nothing of this one, tries again: no and then yes.
-    assert pc.update() == "failed" and pc.hub is None
+    assert pc.update() == "bad-commit" and pc.hub is None
+    assert pc.commands == ["/End", "/Run", "/Run"] and len(pc.notes) == 1
     assert pc.update() == "rolled-back" and pc.hub
-    assert pc.store.load()["pending"] is None
-    assert pc.update() == "bad-commit"  # done; the hub is left alone
-    assert not (pc.layout.data / "hub-to-start").exists()
+    assert pc.store.load()["pending"] is None and not pc.marked
+    assert pc.update() == "bad-commit" and pc.commands == []  # done; the hub is left alone
+
+
+def test_windows_going_back_never_ends_a_hub_that_runs_again(tmp_path, monkeypatch):
+    """Started by signing in, or by Konfusion, while the task cannot be run."""
+    pc = FakeWindows(tmp_path, monkeypatch, run_codes=[1] * 99)
+    assert pc.update() == "failed" and pc.hub is None and pc.marked
+    pc.start_hub()
+    hub = pc.hub
+    for _ in range(3):
+        assert pc.update() == "bad-commit"
+        assert pc.hub == hub and pc.commands == []
+    assert len(pc.notes) == 1
+    assert pc.store.load()["pending"] is None and not pc.marked
+    assert not pc.store.version_dir(NEW).exists()
+
+
+def test_windows_going_back_that_keeps_failing_is_told_once(tmp_path, monkeypatch):
+    pc = FakeWindows(tmp_path, monkeypatch, run_codes=[1] * 99)
+    pc.update()
+    for _ in range(3):
+        assert pc.update() == "bad-commit"
+        assert pc.store.load()["pending"] == {"sha": NEW, "from": OLD}
+    assert len(pc.notes) == 1
+
+
+def test_windows_going_back_does_not_hold_up_a_newer_version(tmp_path, monkeypatch):
+    pc = FakeWindows(tmp_path, monkeypatch, run_codes=[1] * 6)
+    assert pc.update() == "failed"
+    assert pc.update(NEWER) == "updated"
+    assert pc.hub and pc.layout.current_commit() == NEWER
+    assert pc.store.load()["pending"] is None and not pc.marked
+
+
+def test_windows_putting_a_newer_version_off_keeps_the_going_back(tmp_path, monkeypatch):
+    pc = FakeWindows(tmp_path, monkeypatch, run_codes=[1] * 4)
+    assert pc.update() == "failed"
+    pc.start_hub(time.time() + 0.05)
+    time.sleep(0.1)
+    pc.is_hub = None
+    assert pc.update(NEWER) == "failed" and pc.commands == []
+    assert pc.store.load()["pending"] == {"sha": NEW, "from": OLD}
+    assert NEWER not in pc.store.load()["bad"] and len(pc.notes) == 1
+    # It switched to NEWER and back meanwhile; the hub that runs is still the right one.
+    pc.is_hub, hub = True, pc.hub
+    assert pc.update() == "bad-commit"
+    assert pc.commands == [] and pc.hub == hub and pc.store.load()["pending"] is None
+
+
+def test_windows_an_owner_who_quits_is_overruled_once_at_most(tmp_path, monkeypatch):
+    pc = FakeWindows(tmp_path, monkeypatch, run_codes=[1] * 4)
+    assert pc.update() == "failed"
+    pc.start_hub()
+    pc.quit_hub()  # before any run saw it: not known to be the owner's wish
+    assert pc.update() == "rolled-back" and pc.hub
+    pc.quit_hub()
+    assert pc.update() == "bad-commit" and pc.hub is None
+    assert pc.update(NEWER) == "updated" and pc.hub is None and pc.commands == []
+
+
+def test_windows_a_hub_seen_running_again_may_be_quit(tmp_path, monkeypatch):
+    pc = FakeWindows(tmp_path, monkeypatch)
+    (pc.layout.data / "hub-to-start").touch()  # left by an update that was put off
+    pc.start_hub()
+    assert pc.update(OLD) == "up-to-date" and not pc.marked
+    pc.quit_hub()
+    assert pc.update() == "updated" and pc.hub is None and pc.commands == []
+
+
+def test_windows_says_when_going_back_left_the_hub_alone(tmp_path, monkeypatch):
+    pc = FakeWindows(tmp_path, monkeypatch)
+
+    def unhealthy(_layout, wait_s):
+        pc.is_hub = None  # from here on Windows does not say
+        return False
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(pc.layout), "hub_healthy", unhealthy)
+        assert pc.update() == "failed"
+    hub = pc.hub
+    assert hub and pc.commands == ["taskkill", "/End", "/Run"]
+    (note,) = pc.notes
+    assert "went back to" in note and "left running" in note and "started;" not in note
+    # That hub is the failed version's: once Windows answers it is replaced.
+    pc.is_hub = True
+    assert pc.update() == "rolled-back"
+    assert pc.commands == ["taskkill", "/End", "/Run"] and pc.hub != hub
 
 
 def test_windows_puts_an_update_off_when_it_cannot_tell_the_hub(tmp_path, monkeypatch, caplog):

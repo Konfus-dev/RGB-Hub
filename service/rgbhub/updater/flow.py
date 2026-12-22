@@ -54,46 +54,79 @@ def _notify(layout, text: str) -> None:
         log.warning("could not show notification: %s", e)
 
 
-def _roll_back(store, layout, bad: str, target: str) -> str:
-    """Mark `bad` bad and switch back to `target`; the owner is told either way."""
+def _roll_back(store, layout, bad: str, target: str, active: bool = False) -> str:
+    """Mark `bad` bad and switch back to `target`; the owner is told either way,
+    but only once if it keeps failing. `active`: `target` is the active version
+    already, only its hub was not started."""
+    state = store.load()
+    told = bad in state["bad"] and state["pending"] == {"sha": bad, "from": target}
     store.mark_bad(bad)
-    text = (
-        f"RGB-Hub update {short(bad)} didn't start, and going back to "
-        f"{short(target)} failed too; see the log"
-    )
+    store.set_pending(bad, target)
+    went_back = f"RGB-Hub update {short(bad)} didn't start; went back to {short(target)}"
     try:
-        layout.activate(store.version_dir(target))
-        text = (
-            f"RGB-Hub update {short(bad)} didn't start; went back to {short(target)}, "
-            "but the hub could not be started; see the log"
-        )
+        if not active:
+            layout.activate(store.version_dir(target))
+            active = True
         layout.restart_hub()
     except Exception as e:
         # Pending stays recorded, so the next run tries going back again.
         log.warning("going back to %s failed: %s", short(target), e)
+        if not active:
+            text = (
+                f"RGB-Hub update {short(bad)} didn't start, and going back to "
+                f"{short(target)} failed too; see the log"
+            )
+        elif isinstance(e, RestartPutOff):
+            text = f"{went_back}, but the hub that was there was left running: {e}"
+        else:
+            text = f"{went_back}, but the hub could not be started; see the log"
         log.warning(text)
-        _notify(layout, text)
+        if not told:
+            _notify(layout, text)
         return "failed"
+    _went_back(store, bad, target)
+    log.warning(went_back)
+    _notify(layout, went_back)
+    return "rolled-back"
+
+
+def _went_back(store, bad: str, target: str) -> None:
     state = store.load()
     previous = None if state["previous"] in (target, bad) else state["previous"]
     store.set_current(target, previous=previous)  # also clears pending
     store.remove_version(bad)
-    text = f"RGB-Hub update {short(bad)} didn't start; went back to {short(target)}"
-    log.warning(text)
-    _notify(layout, text)
-    return "rolled-back"
+
+
+def _finish_going_back(store, layout, bad: str, target: str) -> str | None:
+    """`target` is active again, but its hub was not started then. Returns
+    "rolled-back" if it is now, None to carry on with a normal check: a newer
+    version is not held up by this.
+
+    Only for a layout with `hub_is_back()` (Windows). The others' hub is started
+    by the system itself; a restart could end one that runs well by now."""
+    hub_is_back = getattr(layout, "hub_is_back", None)
+    if hub_is_back is None:
+        store.clear_pending()
+        return None
+    if hub_is_back():
+        log.info("the hub runs again; going back to %s is finished", short(target))
+        _went_back(store, bad, target)
+        return None
+    log.warning("the hub was not started after going back to %s; trying again", short(target))
+    done = _roll_back(store, layout, bad, target, active=True)
+    return done if done == "rolled-back" else None
 
 
 def _recover(store, layout, current: str | None) -> str | None:
     """Go back if the installed commit is known bad or never passed its health check.
 
-    Returns "rolled-back"/"failed" if it acted, None to carry on with a normal check."""
+    Returns "rolled-back"/"failed" if it acted, None to carry on with a normal check
+    (pending is then None, or a going back whose hub still does not start)."""
     state = store.load()
     pending = state["pending"]
     if pending is not None and pending["sha"] != current:
         if pending["from"] == current and pending["sha"] in state["bad"]:
-            log.warning("going back to %s was not finished", short(current))
-            return _roll_back(store, layout, pending["sha"], current)
+            return _finish_going_back(store, layout, pending["sha"], current)
         store.clear_pending()  # died before the switch: nothing was activated
         pending = None
     if current is None:
@@ -119,6 +152,9 @@ def _update_once(gh, store, layout, health_wait_s: int) -> str:
     recovered = _recover(store, layout, current)
     if recovered is not None:
         return recovered
+    look_for_hub = getattr(layout, "look_for_hub", None)
+    if look_for_hub is not None:
+        look_for_hub()
 
     latest = gh.latest("main")
     if latest == current:
@@ -160,6 +196,7 @@ def _update_once(gh, store, layout, health_wait_s: int) -> str:
         log.info("update %s needs approval for: %s", short(latest), ", ".join(changes))
         layout.request_privileged(new, changes)
 
+    unfinished = store.load()["pending"]
     store.set_pending(latest, current)
     try:
         layout.activate(new)
@@ -167,7 +204,10 @@ def _update_once(gh, store, layout, health_wait_s: int) -> str:
         healthy = layout.hub_healthy(health_wait_s)
     except RestartPutOff as e:  # the old hub runs on; the next run tries this version again
         layout.activate(old)
-        store.clear_pending()
+        if unfinished:
+            store.set_pending(unfinished["sha"], unfinished["from"])
+        else:
+            store.clear_pending()
         store.remove_version(latest)
         log.warning("update to %s put off: %s", short(latest), e)
         return "failed"
