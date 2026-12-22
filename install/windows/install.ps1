@@ -23,7 +23,8 @@ What it does:
 Settings start as the defaults; an existing %APPDATA%\rgbhub\settings.json is
 never touched.
 
-Where Konfusion manages RGB-Hub it says so and stops; -Repair installs it on its own.
+Where Konfusion manages RGB-Hub it says so and stops; -Repair installs it on its own,
+once RGB Hub is switched off in Konfusion's Settings.
 Already installed: it says so and stops (RGB-Hub keeps itself up to date).
 -Repair installs everything again. A setup that stopped at the admin prompt
 is finished by running this again.
@@ -83,6 +84,11 @@ function Get-Steps([string]$State, [bool]$Repair) {
     if ($Repair -or ($State -eq 'new')) { return @('python', 'version', 'setup') }
     if ($State -eq 'unfinished') { return @('setup') }
     return @()
+}
+
+function Test-KonfusionRunsIt([string]$AppData) {
+    # Is RGB Hub switched on in Konfusion? (Then its manifest is in Konfusion's folder.)
+    return (Test-Path -LiteralPath (Join-Path $AppData 'Konfusion\plugins\rgbhub.toml'))
 }
 
 function Read-Pins([string]$Path) {
@@ -215,6 +221,9 @@ try {
     if (-not $Repair -and (Test-Path -LiteralPath $managed)) {
         Say 'Konfusion manages RGB-Hub on this PC; use Konfusion''s Settings. (-Repair installs it on its own.)'
         exit 0
+    }
+    if (Test-KonfusionRunsIt $env:APPDATA) {
+        throw 'Konfusion runs RGB Hub on this PC, and two would get in each other''s way. Switch RGB Hub off in Konfusion''s Settings first, then run this again.'
     }
     $tasksThere = @($Tasks | Where-Object { Get-ScheduledTask -TaskName $_ -ErrorAction SilentlyContinue }).Count -eq $Tasks.Count
     $found = Get-InstallState $root $tasksThere

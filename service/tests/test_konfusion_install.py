@@ -326,6 +326,98 @@ def test_failed_manifest_write_goes_back(pc, monkeypatch):
     assert snapshot(pc) == before
 
 
+DISK_FULL = OSError(28, "No space left on device")
+HELD_OPEN = PermissionError(13, "The process cannot access the file")
+
+
+def failing_after_the_switch(pc, monkeypatch, why, undo_too):
+    """Everything up to the switch to B works, then `why`; going back to A fails as well."""
+    pc.standalone(A)
+    pc.failed = False
+    (pc.plugins / "rgbhub.toml").write_text("id = 'rgbhub'\n")
+    activate = pc.layout.activate
+
+    def switch(version):
+        if undo_too and pc.layout.current_commit() == B:
+            raise why
+        activate(version)
+
+    def write(plugins, texts):
+        (pc.plugins / "rgbhub.toml").write_text("half\n")
+        pc.failed = True
+        raise why
+
+    monkeypatch.setattr(pc.layout, "activate", switch)
+    monkeypatch.setattr(install_mod.manifests, "write", write)
+
+
+@pytest.mark.parametrize("why", [DISK_FULL, HELD_OPEN], ids=["disk full", "held open"])
+def test_a_failed_undo_keeps_the_version_that_is_active(pc, monkeypatch, why):
+    with monkeypatch.context() as m:
+        failing_after_the_switch(pc, m, why, undo_too=True)
+        assert pc.install(B)[0] == 1
+        assert why.strerror in pc.said
+    # What `current` names is there, so the hub has a version to run.
+    assert pc.layout.current_commit() == B
+    assert (pc.store.version_dir(B) / "service/rgbhub/updater/flow.py").is_file()
+    # The rest was undone all the same, and the way back is still known.
+    assert (pc.plugins / "rgbhub.toml").read_text() == "id = 'rgbhub'\n"
+    assert not (pc.root / "managed").exists()
+    assert pc.pending() == {"sha": B, "from": A} and pc.store.load()["current"] == A
+    assert pc.hook("--rollback", B)[0] == 0
+    assert pc.layout.current_commit() == A and not pc.store.version_dir(B).exists()
+
+
+def test_the_next_install_works_after_a_failed_undo(pc, monkeypatch):
+    with monkeypatch.context() as m:
+        failing_after_the_switch(pc, m, DISK_FULL, undo_too=True)
+        assert pc.install(B)[0] == 1
+    assert pc.install(B)[0] == 0
+    assert pc.pending() == {"sha": B, "from": A} and (pc.root / "managed").exists()
+
+
+@pytest.mark.parametrize("broken", ["manifests", "state"])
+def test_one_undo_step_that_fails_does_not_stop_the_others(pc, monkeypatch, broken):
+    with monkeypatch.context() as m:
+        failing_after_the_switch(pc, m, DISK_FULL, undo_too=False)
+
+        def fail(*_):
+            raise DISK_FULL
+
+        if broken == "manifests":
+            m.setattr(install_mod.manifests, "put_back", fail)
+        else:
+            save = Store.save
+
+            def full(store, state):
+                if pc.failed:
+                    raise DISK_FULL
+                save(store, state)
+
+            m.setattr(Store, "save", full)
+        assert pc.install(B)[0] == 1
+    assert pc.layout.current_commit() == A
+    assert not (pc.root / "managed").exists()
+    if broken == "manifests":
+        assert pc.store.load()["pending"] is None
+    else:
+        assert (pc.plugins / "rgbhub.toml").read_text() == "id = 'rgbhub'\n"
+    assert pc.store.version_dir(A).is_dir() and not pc.store.version_dir(B).exists()
+    assert pc.install(B)[0] == 0 and pc.pending() == {"sha": B, "from": A}
+
+
+def test_a_clean_pc_where_the_undo_fails_keeps_what_is_active(pc, monkeypatch):
+    def fail(*_):
+        raise HELD_OPEN
+
+    with monkeypatch.context() as m:
+        m.setattr(install_mod.manifests, "write", fail)
+        m.setattr(pc.layout, "deactivate", fail)
+        assert pc.install(A)[0] == 1
+    assert pc.layout.current_commit() == A and pc.store.version_dir(A).is_dir()
+    assert not (pc.root / "managed").exists()
+
+
 def test_interrupted_install_is_finished_by_the_next_one(pc, monkeypatch):
     pc.standalone(A)
     (pc.plugins / "rgbhub.toml").write_text("id = 'rgbhub'\n")
@@ -394,6 +486,96 @@ def test_reinstalling_repairs_a_damaged_version_or_keeps_it(pc, monkeypatch):
     assert helper.read_text() == "# damaged\n"  # what runs is still there, whole
     assert pc.install(A, src)[0] == 0
     assert helper.read_text() == "# helper\n"
+
+
+def damaged(pc):
+    """A is active and damaged -> (its files as Konfusion exports them, the damaged one)"""
+    src = tree(pc.tmp / "src", A)
+    assert pc.install(A, src)[0] == 0
+    helper = pc.store.version_dir(A) / "helper/rgbhub_ram_helper.py"
+    helper.write_text("# damaged\n")
+    return src, helper
+
+
+def test_a_damaged_version_stays_in_place_while_it_is_made_again(pc, monkeypatch):
+    src, helper = damaged(pc)
+    active = pc.store.version_dir(A)
+    seen = []
+    for step in ("prepare", "self_check"):
+        real = getattr(pc.layout, step)
+
+        def look(version, step=step, real=real):
+            assert helper.is_file() and (active / "service").is_dir()  # the hub runs from it
+            if Path(version) != active:
+                seen.append(step)
+                assert (Path(version) / "helper/rgbhub_ram_helper.py").read_text() == "# helper\n"
+            return real(version)
+
+        monkeypatch.setattr(pc.layout, step, look)
+    assert pc.install(A, src)[0] == 0
+    assert seen == ["prepare", "self_check"]
+    assert helper.read_text() == "# helper\n"
+    assert [p.name for p in (pc.root / "versions").iterdir()] == [A]
+
+
+def test_a_damaged_versions_libraries_are_not_copied_into_the_new_one(win):
+    src, _ = damaged(win)
+    libraries = win.store.version_dir(A) / "site-packages"
+    (libraries / "broken.py").write_text("damaged")
+    win.run.calls.clear()
+    assert win.install(A, src)[0] == 0
+    assert not (libraries / "broken.py").exists()
+    assert [c for c in win.programs() if "pip.whl" in c]
+
+
+def test_a_damaged_version_that_is_held_open_stays_and_that_is_said(pc, monkeypatch):
+    src, helper = damaged(pc)
+    rename = os.rename
+
+    def held(old, new):
+        if Path(old) == pc.store.version_dir(A):
+            raise HELD_OPEN
+        rename(old, new)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "rename", held)
+        assert pc.install(A, src)[0] == 1 and "in use" in pc.said
+    assert helper.read_text() == "# damaged\n" and pc.layout.current_commit() == A
+    assert [p.name for p in (pc.root / "versions").iterdir()] == [A]
+
+
+@pytest.mark.parametrize("done", [1, 2])
+def test_a_repair_ended_in_the_middle_of_the_swap_is_finished(pc, monkeypatch, done):
+    """Ended after the first or the second rename: a whole version is there afterwards."""
+    src, helper = damaged(pc)
+    active = pc.store.version_dir(A)
+    rename, swaps = os.rename, []
+
+    class Killed(BaseException):
+        pass
+
+    def until(old, new):
+        rename(old, new)
+        if active in (Path(old), Path(new)):
+            swaps.append(new)
+            if len(swaps) == done:
+                raise Killed
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "rename", until)
+        with pytest.raises(Killed):
+            pc.install(A, src)
+    assert pc.install(A, src)[0] == 0
+    assert helper.read_text() == "# helper\n"
+    assert [p.name for p in (pc.root / "versions").iterdir()] == [A]
+
+
+def test_an_active_version_whose_folder_is_gone_is_made_again(pc):
+    src = tree(pc.tmp / "src", A)
+    assert pc.install(A, src)[0] == 0
+    shutil.rmtree(pc.store.version_dir(A))
+    assert pc.install(A, src)[0] == 0
+    assert pc.store.version_dir(A).is_dir()
 
 
 def test_managed_install_refuses_the_working_copy_and_odd_arguments(ubuntu):

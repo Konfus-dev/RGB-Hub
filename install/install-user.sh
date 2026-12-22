@@ -17,7 +17,8 @@
 # --allow-detector-scan  agree in advance to OpenRGB's one full hardware
 #                        scan, if it is needed (otherwise you are asked;
 #                        see install/openrgb-detector-scan.sh)
-# --standalone  install it on its own although Konfusion is here
+# --standalone  install it on its own although Konfusion is here (first
+#               switch RGB Hub off in Konfusion's Settings)
 set -euo pipefail
 
 usage="Usage: bash install/install-user.sh [--release | --dev] [--allow-detector-scan] [--standalone]"
@@ -45,6 +46,11 @@ fi
 if [[ -z $standalone && -e "$HOME/.local/share/konfusion/hub/konfusion_client.py" ]]; then
     echo "Konfusion manages RGB Hub on this PC; use Konfusion's Settings"
     exit 0
+fi
+if [[ -e "$HOME/.config/konfusion/plugins/rgbhub.toml" ]]; then
+    echo "Konfusion runs RGB Hub on this PC, and two would get in each other's way." >&2
+    echo "Switch RGB Hub off in Konfusion's Settings first, then run this again." >&2
+    exit 1
 fi
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

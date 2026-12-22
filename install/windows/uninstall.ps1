@@ -33,13 +33,31 @@ if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
 }
 
 $Program = Join-Path $env:ProgramFiles 'RGB-Hub'
-$UserHome = Join-Path $env:SystemDrive "Users\$User"
-$AppRoot = Join-Path $UserHome 'AppData\Local\Programs\RGB-Hub'
-$Data = Join-Path $UserHome 'AppData\Local\rgbhub'
-$Roaming = Join-Path $UserHome 'AppData\Roaming\rgbhub'
-$Startup = Join-Path $UserHome 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\RGB-Hub-setup.cmd'
+if (-not $Managed) {  # Konfusion's admin helper sets no SystemDrive, and the owner's folders are not for it
+    $UserHome = Join-Path $env:SystemDrive "Users\$User"
+    $AppRoot = Join-Path $UserHome 'AppData\Local\Programs\RGB-Hub'
+    $Data = Join-Path $UserHome 'AppData\Local\rgbhub'
+    $Roaming = Join-Path $UserHome 'AppData\Roaming\rgbhub'
+    $Startup = Join-Path $UserHome 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\RGB-Hub-setup.cmd'
+}
 $Record = Join-Path $Program 'disabled-services.json'
 $StartTypes = @{ 0 = 'boot'; 1 = 'system'; 2 = 'auto'; 3 = 'demand'; 4 = 'disabled' }
+
+. "$PSScriptRoot\ram-task.ps1"  # Stop-RamTask
+try {
+    # First: if the RAM helper does not stop, everything stays as it is.
+    Stop-RamTask
+    Start-Sleep -Seconds 1
+    foreach ($process in @(Get-CimInstance Win32_Process)) {
+        if ($process.ExecutablePath -and $process.ExecutablePath.StartsWith("$Program\", 'OrdinalIgnoreCase')) {
+            throw ("$($process.Name) ($($process.ProcessId)) is still running from $Program. It was left alone, " +
+                'because it may be writing to the RAM. Restart the PC, then try again.')
+        }
+    }
+} catch {
+    Write-Host "Nothing was removed. $_"
+    exit 1
+}
 
 foreach ($task in @('RGB-Hub update', 'RGB-Hub', 'RGB-Hub RAM')) {
     if (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) {
@@ -117,21 +135,22 @@ try {
     Write-Host 'Their earlier start types can be set again in the Services app.'
 }
 
-# Anything still running from the two install folders (the hub, the RAM helper,
-# the updater) would keep its files in use.
-try {
-    foreach ($process in @(Get-CimInstance Win32_Process)) {
-        $exe = $process.ExecutablePath
-        if ($exe -and ($exe.StartsWith("$Program\", 'OrdinalIgnoreCase') -or
-                (-not $Managed -and $exe.StartsWith("$AppRoot\", 'OrdinalIgnoreCase')))) {
-            Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
-            Write-Host "Stopped $($process.Name) ($($process.ProcessId))"
+# Anything still running from the owner's install folder (the hub, the updater) would
+# keep its files in use. (Konfusion stops the hub itself.)
+if (-not $Managed) {
+    try {
+        foreach ($process in @(Get-CimInstance Win32_Process)) {
+            $exe = $process.ExecutablePath
+            if ($exe -and $exe.StartsWith("$AppRoot\", 'OrdinalIgnoreCase')) {
+                Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
+                Write-Host "Stopped $($process.Name) ($($process.ProcessId))"
+            }
         }
+    } catch {
+        Write-Host "Could not look for RGB-Hub programs still running: $_"
     }
-} catch {
-    Write-Host "Could not look for RGB-Hub programs still running: $_"
+    Start-Sleep -Seconds 1
 }
-Start-Sleep -Seconds 1
 
 $left = @()
 if ($Managed) {

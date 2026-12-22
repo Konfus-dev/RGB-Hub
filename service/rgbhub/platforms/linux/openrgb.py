@@ -16,7 +16,8 @@ OpenRGB runs any detector its config does not name, so a newer OpenRGB with
 new detectors could probe the RAM after all. The config is therefore tied to
 the OpenRGB program it was made with:
 
-    ... --record-program <config folder>   remember the installed OpenRGB (the installer does this)
+    ... --record-program <config folder> [program]
+                                           remember the installed OpenRGB (the installer does this)
     ... --check-program <config folder>    fail if OpenRGB has changed since, or the
                                            config has lost its detector list (run before each start)
 
@@ -130,7 +131,7 @@ def _detectors(folder: Path) -> dict:
     return detectors if isinstance(detectors, dict) else {}
 
 
-INSTALL_AGAIN = "Run install/install-user.sh again"
+INSTALL_AGAIN = "Run install/install-user.sh again to repair that."
 
 
 def why_unsafe_to_start(
@@ -146,14 +147,14 @@ def why_unsafe_to_start(
         return (
             "OpenRGB has been updated since RGB Hub was set up (or set-up never finished). "
             "Not starting it: a new version may probe the RAM. "
-            f"{how} to re-check it."
+            f"{how}"
         )
     detectors = _detectors(folder)
     if len(detectors) < MIN_KNOWN_DETECTORS:
         return (
             f"OpenRGB's config in {folder} names only {len(detectors)} detectors; its list "
             "is lost. Not starting it: it would probe all other hardware, RAM included. "
-            f"{how} to rebuild the list."
+            f"{how}"
         )
     extra = sorted(name for name, on in detectors.items() if on and name not in DETECTORS)
     if extra:
@@ -161,15 +162,24 @@ def why_unsafe_to_start(
     return None
 
 
+def scan_script() -> Path:
+    """install/openrgb-detector-scan.sh of this version. An installed package is in the
+    version's .venv, away from it; without a venv this is the checkout."""
+    script = Path(sys.prefix).parent / "install" / "openrgb-detector-scan.sh"
+    if script.is_file():
+        return script
+    return Path(__file__).resolve().parents[4] / "install" / "openrgb-detector-scan.sh"
+
+
 def how_to_scan(folder: Path) -> str:
     """The one full hardware scan OpenRGB needs, which asks the owner first. Only a
     terminal can: nothing here ever starts it."""
-    scan = Path(__file__).resolve().parents[4] / "install" / "openrgb-detector-scan.sh"
-    module = f"{shlex.quote(sys.executable)} -m rgbhub.platforms.linux.openrgb"
-    where = shlex.quote(str(folder))
+    command = shlex.join(["bash", str(scan_script()), str(folder), "--finish"])
     return (
-        f"In a terminal, run: bash {shlex.quote(str(scan))} {where} && {module} {where} && "
-        f"{module} --record-program {where} (it asks first, and says what the scan does)"
+        "Only the case lights are missing until then; everything else works.\n"
+        "It takes one full hardware scan, which can jam the RAM lights (and the RAM's "
+        "temperature sensors) until you restart the PC. When you are ready for that, run "
+        f"this in a terminal; it asks before it starts:\n{command}"
     )
 
 
@@ -195,7 +205,7 @@ if __name__ == "__main__":
     if sys.argv[1] == "--run":
         sys.exit(run())
     elif sys.argv[1] == "--record-program":
-        record_program(Path(sys.argv[2]))
+        record_program(Path(sys.argv[2]), *sys.argv[3:4])
     elif sys.argv[1] == "--check-program":
         reason = why_unsafe_to_start(Path(sys.argv[2]))
         if reason:

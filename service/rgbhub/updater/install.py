@@ -124,43 +124,49 @@ def _holds(version: Path, tree: Path) -> bool:
         return False
 
 
-def _unpack_tree(store: Store, tree: Path, sha: str) -> Path:
-    """`tree` into versions/<sha>/, through a zip and so through the Store's own way in."""
+def _unpack_tree(store: Store, tree: Path, sha: str, final: Path) -> None:
+    """`tree` into `final`, through a zip and so through the Store's own way in."""
     with tempfile.TemporaryDirectory(prefix="rgbhub-install-") as tmp:
         zip_path = Path(tmp) / f"{sha}.zip"
         with zipfile.ZipFile(zip_path, "w", strict_timestamps=False) as zf:
             for name in _files(tree):
                 zf.write(tree / name, f"rgbhub-{sha}/{name.as_posix()}")
-        return store.unpack(zip_path, sha)
+        store.unpack(zip_path, sha, final)
 
 
 def _make_version(store: Store, layout, tree: Path, sha: str) -> tuple[Path, bool]:
-    """The version's folder, ready to run and checked, and whether it was made just now.
+    """The version's folder, ready to run and checked, and whether it is new here.
     One that is there and good is taken as it is: that needs no network, and it may be
-    running. Otherwise it is made again; if that fails the old one comes back."""
+    running. One that is damaged is made again beside it, and stays until that is done."""
     version = store.version_dir(sha)
-    if version.is_dir():
-        if _holds(version, tree) and layout.self_check(version):
-            return version, False
-        try:
-            store.set_aside(sha)
-        except OSError as e:
-            raise UpdateError(
-                f"version {short(sha)} is damaged, but in use, so it cannot be made again: {e}"
-            ) from e
+    there = version.is_dir()
+    if there and _holds(version, tree) and layout.self_check(version):
+        return version, False
+    again = there or layout.current_commit() == sha
+    folder = store.beside(sha) if again else version
     try:
         progress(15, "Unpacking the new version")
-        _unpack_tree(store, tree, sha)
+        _unpack_tree(store, tree, sha, folder)
         progress(25, "Installing its Python packages")
-        layout.prepare(version)
+        layout.prepare(folder)
         progress(65, "Checking that it works")
-        if not layout.self_check(version):
+        if not layout.self_check(folder):
             raise UpdateError(f"version {short(sha)} failed its self-check; nothing was changed")
     except Exception:
-        store.remove_version(sha)
-        store.put_back()
+        if again:
+            store.clean_partials()
+        else:
+            store.remove_version(sha)
         raise
-    return version, True
+    if again:
+        try:
+            store.swap_in(sha)
+        except OSError as e:
+            store.clean_partials()
+            raise UpdateError(
+                f"version {short(sha)} is damaged, but in use, so it was not replaced: {e}"
+            ) from e
+    return version, not again
 
 
 def install_managed(
@@ -178,7 +184,7 @@ def install_managed(
         if not got:
             raise UpdateError("an update is running right now; try again in a minute")
         progress(5, "Looking at what is installed")
-        store.put_back()  # left by a run that was ended
+        store.finish_swaps()  # left by a run that was ended
         store.clean_partials()
         layout.managed = True
         version, made = _make_version(store, layout, Path(tree), sha)
@@ -191,11 +197,9 @@ def install_managed(
             )
             _put_on_trial(store, layout, version, plugins, texts)
         except Exception:
-            if made:
+            if made and layout.current_commit() != sha:  # (an undo that failed too)
                 store.remove_version(sha)
-                store.put_back()
             raise
-        store.drop_aside(sha)
         if layout.setup_missing():
             return [("rgbhub/setup", "its parts with admin rights are not installed yet")]
         changes = layout.privileged_changes(None, version)
@@ -218,14 +222,24 @@ def _put_on_trial(store: Store, layout, version: Path, plugins, texts: dict[str,
     except Exception as e:
         log.warning("switching to %s failed: %s", short(sha), e)
         if active is None:
-            layout.deactivate()
+            _undo("switching", layout.deactivate)
         elif active != sha:
-            layout.activate(store.version_dir(active))
-        manifests.put_back(saved)
-        store.save(before)
+            _undo("switching", layout.activate, store.version_dir(active))
+        _undo("Konfusion's manifests", manifests.put_back, saved)
+        if layout.current_commit() == active:
+            _undo("the update state", store.save, before)
+        # else `sha` still is the active one: the state goes on saying what to go back to.
         if not was_managed:
-            marker.unlink(missing_ok=True)
+            _undo("the note that Konfusion updates it", marker.unlink, True)
         raise
+
+
+def _undo(what: str, step, *args) -> None:
+    """One step back. If it fails that is logged, and the others are still done."""
+    try:
+        step(*args)
+    except Exception as e:
+        log.warning("could not undo %s: %s", what, e)
 
 
 def _note_way_back(store: Store, active: str | None, sha: str) -> None:

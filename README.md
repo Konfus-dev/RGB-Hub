@@ -93,11 +93,15 @@ are for a PC without it. What it uses is in
   them from files it checked itself.
 - **Settings are never touched** by installing, updating or going back.
 - The case lights need OpenRGB's one full hardware scan the first time and after
-  OpenRGB was updated (see below). Konfusion never starts it: the log of "OpenRGB
-  server (case lights)" has the command to run in a terminal, which asks first.
+  OpenRGB was updated. Until then only the case lights are missing. The scan can
+  jam the RAM lights until you restart the PC, so Konfusion never starts it: when
+  you are ready, run the one command that the log of "OpenRGB server (case
+  lights)" shows in a terminal. It asks first; restart the PC afterwards.
 
-To install RGB Hub on its own all the same: `install-user.sh --standalone`,
-or `install.ps1 -Repair` on Windows.
+To install RGB Hub on its own all the same, switch it off in Konfusion's
+Settings first, then run `install-user.sh --standalone`, or `install.ps1
+-Repair` on Windows. While it is on in Konfusion both refuse: two hubs would
+run at once.
 
 ## Install on a GNOME desktop (Ubuntu)
 
@@ -125,7 +129,7 @@ gnome-extensions enable rgbhub@konfus-dev.github.io
 
 If Konfusion is on this PC, step 2 only says so and stops: Konfusion
 installs, starts and updates RGB Hub then. `--standalone` installs it on its
-own all the same.
+own all the same, once RGB Hub is switched off in Konfusion's Settings.
 
 RGB Hub has no window or menu button of its own on Ubuntu. Its settings are
 in `~/.config/rgbhub/settings.json`, which Konfusion's page changes for you

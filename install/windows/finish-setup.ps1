@@ -99,6 +99,8 @@ $Services = @('HPOmenCap', 'HPOmenCustomCapDriver', 'HpTouchpointAnalyticsServic
 $SystemSid = 'S-1-5-18'
 $AdminsSid = 'S-1-5-32-544'
 
+. "$PSScriptRoot\ram-task.ps1"  # Restart-RamTask
+
 function Test-Reparse([string]$Path) {
     # A link or junction (or anything else that redirects): never written through.
     if (-not (Test-Path -LiteralPath $Path)) { return $false }
@@ -413,16 +415,6 @@ function Install-Managed {
     Say 'Installed the RAM helper and setup scripts'
 }
 
-function Restart-RamTask {
-    Stop-ScheduledTask -TaskName 'RGB-Hub RAM' -ErrorAction SilentlyContinue
-    for ($i = 0; $i -lt 20; $i++) {  # started while it still runs, the start would be ignored
-        if ([string](Get-ScheduledTask -TaskName 'RGB-Hub RAM').State -ne 'Running') { break }
-        Start-Sleep -Milliseconds 500
-    }
-    Start-ScheduledTask -TaskName 'RGB-Hub RAM'
-    Say 'RAM helper restarted'
-}
-
 try {
     if (-not (Test-Admin)) {
         throw 'finish-setup.ps1 needs admin rights.'
@@ -440,6 +432,7 @@ try {
             Disable-HpServices
         }
         Restart-RamTask
+        Say 'RAM helper restarted'
         exit 0
     }
     # Nothing on the way to the owner's folders may redirect elsewhere.
@@ -468,6 +461,7 @@ try {
         }
         Register-Tasks $Owner
         Restart-RamTask
+        Say 'RAM helper restarted'
         exit 0
     }
 

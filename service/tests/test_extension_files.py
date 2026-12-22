@@ -73,6 +73,20 @@ def test_installer_leaves_a_pc_with_konfusion_to_konfusion(tmp_path):
     assert SAYS not in done.stdout and "has no 'main' branch" in done.stderr
 
 
+def test_standalone_is_refused_while_konfusion_runs_rgb_hub(tmp_path):
+    """Otherwise two hubs and two OpenRGB servers would run."""
+    manifest = tmp_path / "home/.config/konfusion/plugins/rgbhub.toml"
+    manifest.parent.mkdir(parents=True)
+    manifest.touch()
+    for args in (["--standalone"], ["--standalone", "--dev"]):
+        done = run_installer(tmp_path, *args)
+        assert done.returncode == 1 and "main" not in done.stderr
+        assert "Switch RGB Hub off in Konfusion's Settings first" in done.stderr
+        assert os.listdir(tmp_path / "home") == [".config"]  # nothing was done
+    manifest.unlink()
+    assert "has no 'main' branch" in run_installer(tmp_path, "--standalone").stderr
+
+
 def test_installer_goes_on_without_konfusion(tmp_path):
     (tmp_path / "home").mkdir()
     done = run_installer(tmp_path)

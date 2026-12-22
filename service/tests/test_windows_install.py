@@ -1288,6 +1288,50 @@ def test_install_ps1_knows_what_is_installed_and_what_to_do(tmp_path):
         assert steps(state_, True) == "python,version,setup"
 
 
+@needs_pwsh
+def test_install_ps1_leaves_a_pc_where_konfusion_runs_rgb_hub(tmp_path):
+    """-Repair too: otherwise two hubs would run."""
+    local = tmp_path / "Users/me/AppData/Local"
+    manifest = tmp_path / "Users/me/AppData/Roaming/Konfusion/plugins/rgbhub.toml"
+    manifest.parent.mkdir(parents=True)
+    manifest.touch()
+    (local / "Programs/RGB-Hub").mkdir(parents=True)
+    marker = local / "Programs/RGB-Hub/managed"
+    marker.touch()
+    script = tmp_path / "install.ps1"  # as an owner's: Linux' PowerShell knows no accounts
+    who = "[Security.Principal.WindowsIdentity]::GetCurrent()"
+    text = INSTALL_PS1.read_text().replace(who, "@{ Name = 'PC\\me' }")
+    admin = text.index("    $elevated = (New-Object")
+    text = (
+        text[:admin] + "    $elevated = $false\n" + text[text.index("    if (Test-OtherAccount") :]
+    )
+    script.write_text(text)
+    command = (
+        "function Get-CimInstance { @{ Manufacturer = 'HP'; Model = 'OMEN' } }; "
+        "function Get-ScheduledTask { }; function Invoke-WebRequest { throw 'went on' }; "
+        f"& '{script}' -Repair; exit $LASTEXITCODE"
+    )
+    home = tmp_path / "Users/me"
+    env = {**os.environ, "SystemDrive": str(tmp_path), "USERPROFILE": str(home)}
+    env |= {"LOCALAPPDATA": str(local), "APPDATA": str(home / "AppData/Roaming")}
+
+    def run():
+        return subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    done = run()
+    assert done.returncode == 1 and marker.exists()
+    assert "Switch RGB Hub off in Konfusion's Settings first" in done.stdout
+    manifest.unlink()
+    shutil.copy(INSTALL / "windows/pins.json", tmp_path)
+    assert "went on" in run().stdout
+
+
 def test_install_ps1_installs_with_the_updaters_own_code():
     text = INSTALL_PS1.read_text()
     # The same boot line as install-user.sh / install-batocera.sh.

@@ -7,7 +7,9 @@ root are replaced, with stand-ins for every program that would change the PC."""
 import hashlib
 import json
 import os
+import pty
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -340,98 +342,318 @@ def test_root_scripts_take_nothing_from_the_users_folders():
 # ---- the elevated PowerShell scripts ------------------------------------------------------------
 
 
-def pwsh(script, stubs, tmp_path, **env):
-    """Run a script with PowerShell functions in place of Windows' commands."""
-    run = f"& '{WINDOWS / script}'; exit $LASTEXITCODE"
-    command = f"$ErrorActionPreference = 'Stop'; {stubs}; {run}"
-    return subprocess.run(
-        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command],
-        env={**os.environ, "ProgramFiles": str(tmp_path / "PF"), **env},
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-
-
-TASKS = r"""
-$global:Tasks = @{{ {tasks} }}
-function Get-ScheduledTask {{ param($TaskName, $TaskPath, $ErrorAction)
-    if ($global:Tasks.ContainsKey($TaskName)) {{
-        [pscustomobject]@{{ TaskName = $TaskName; State = $global:Tasks[$TaskName] }} }} }}
-function Stop-ScheduledTask {{ param($TaskName, $TaskPath, $ErrorAction)
-    Write-Host "stop $TaskName"
-    if ($global:Tasks.ContainsKey($TaskName)) {{ $global:Tasks[$TaskName] = 'Ready' }} }}
-function Start-ScheduledTask {{ param($TaskName, $TaskPath, $ErrorAction)
-    Write-Host "start $TaskName"; $global:Tasks[$TaskName] = 'Running' }}
-function Unregister-ScheduledTask {{ param($TaskName, $TaskPath, [switch]$Confirm, $ErrorAction)
-    Write-Host "unregister $TaskName"; $global:Tasks.Remove($TaskName) }}
-function Start-Sleep {{ }}
-"""
-
-
-def tasks(*names):
-    return TASKS.format(tasks="; ".join(f"'{n}' = 'Running'" for n in names))
-
-
-@needs_pwsh
-def test_retire_tasks_removes_the_two_standalone_tasks_only(tmp_path):
-    stubs = tasks("RGB-Hub", "RGB-Hub update", "RGB-Hub RAM")
-    done = pwsh("konfusion-retire-tasks.ps1", stubs, tmp_path)
-    assert done.returncode == 0, done.stdout + done.stderr
-    gone = re.findall(r"^unregister (.*)$", done.stdout, re.MULTILINE)
-    assert sorted(gone) == ["RGB-Hub", "RGB-Hub update"]
-    assert "stop RGB-Hub RAM" not in done.stdout
-    assert pwsh("konfusion-retire-tasks.ps1", tasks("RGB-Hub RAM"), tmp_path).returncode == 0
-    stuck = stubs + "\nfunction Unregister-ScheduledTask { }"
-    assert pwsh("konfusion-retire-tasks.ps1", stuck, tmp_path).returncode == 1
-
-
-@needs_pwsh
-def test_ram_restart_restarts_the_ram_task_only(tmp_path):
-    done = pwsh("konfusion-ram-restart.ps1", tasks("RGB-Hub", "RGB-Hub RAM"), tmp_path)
-    assert done.returncode == 0, done.stdout + done.stderr
-    acts = re.findall(r"^(?:stop|start|unregister) .*$", done.stdout, re.MULTILINE)
-    assert acts == ["stop RGB-Hub RAM", "start RGB-Hub RAM"]
-    done = pwsh("konfusion-ram-restart.ps1", tasks("RGB-Hub"), tmp_path)
-    assert done.returncode == 1 and "RGB-Hub RAM" in done.stdout + done.stderr
-
-
 def ps_function(name, script="finish-setup.ps1"):
     text = (WINDOWS / script).read_text()
     start = text.index(f"function {name}")
     return text[start : text.index("\n}\n", start) + 3]
 
 
-def test_managed_setup_registers_only_the_ram_task_and_trusts_only_its_own_tree():
-    text = (WINDOWS / "finish-setup.ps1").read_text()
-    register = ps_function("Register-Tasks")
-    head, _, rest = register.partition("if (-not $Managed) {")
-    assert "Register-ScheduledTask" not in head
-    assert re.findall(r"-TaskName '([^']+)'", rest) == ["RGB-Hub", "RGB-Hub update", "RGB-Hub RAM"]
-    inside = rest[: rest.index("\n    }\n")]
-    assert "'RGB-Hub'" in inside and "'RGB-Hub update'" in inside and "RGB-Hub RAM" not in inside
-    managed = ps_function("Install-Managed")
-    assert "$PSScriptRoot" in managed
-    for users in ("$AppRoot", "$UserHome", "$Data", "$Local", "$From", "verify_update.py --from"):
-        assert users not in managed, users
-    # The managed branch is over before anything of the owner's profile is written.
-    main = text[text.index("try {\n    if (-not (Test-Admin))") :]
-    branch = main[main.index("if ($Managed) {") :]
-    branch = branch[: branch.index("exit 0")]
-    assert "Install-Managed" in branch and "Register-Tasks" in branch
-    writes = main.index("New-Item -ItemType Directory -Force -Path $Data")
-    assert main.index("if ($Managed) {") < writes
-    for users in ("Reset-OwnerFolder", "New-RamKey", "$Startup", "'RGB-Hub update'", "$Roaming"):
-        assert users not in branch, users
+# What Konfusion's admin helper sets for an item on Windows, and nothing else: it clears the
+# rest (Get-KonfusionItemEnv in the toolset's Windows/admin/konfusion-admin.ps1). So there is
+# no SystemDrive, HOMEDRIVE, USERNAME or PUBLIC.
+RUNNER_ENV = """PATH PSModulePath LANG KONFUSION_ELEVATED TEMP TMP TMPDIR HOME USERPROFILE APPDATA
+LOCALAPPDATA KONFUSION_USER KONFUSION_USER_SID KONFUSION_USER_PROFILE SystemRoot windir ComSpec
+PATHEXT ProgramFiles ProgramW6432 ProgramFiles(x86) CommonProgramFiles ProgramData ALLUSERSPROFILE
+OS NUMBER_OF_PROCESSORS PROCESSOR_ARCHITECTURE COMPUTERNAME KONFUSION_SOURCE""".split()
+SID = "S-1-5-21-1-2-3-1001"
+OURS = "RGB-Hub", "RGB-Hub update", "RGB-Hub RAM"
+SERVICES = ("HPOmenCap", "HPOmenCustomCapDriver")
+
+# Windows' commands. What would change the PC is only noted, a line each.
+WINDOWS_COMMANDS = r"""
+$ErrorActionPreference = 'Stop'
+$PSStyle.OutputRendering = 'PlainText'
+$global:Tasks = @{{ {tasks} }}
+$global:Stuck = ${stuck}
+$global:Process = ${process}
+function global:Note($Text) {{ Add-Content -LiteralPath '{calls}' -Value $Text }}
+function Get-ScheduledTask {{ param($TaskName, $ErrorAction)
+    if ($global:Tasks.ContainsKey($TaskName)) {{
+        [pscustomobject]@{{ TaskName = $TaskName; State = $global:Tasks[$TaskName] }} }} }}
+function Stop-ScheduledTask {{ param($TaskName, $ErrorAction)
+    Note "stop $TaskName"
+    if ($global:Tasks.ContainsKey($TaskName) -and -not $global:Stuck) {{
+        $global:Tasks[$TaskName] = 'Ready' }} }}
+function Start-ScheduledTask {{ param($TaskName, $ErrorAction)
+    Note "start $TaskName"; $global:Tasks[$TaskName] = 'Running' }}
+function Unregister-ScheduledTask {{ param($TaskName, [switch]$Confirm, $ErrorAction)
+    Note "unregister $TaskName"; $global:Tasks.Remove($TaskName) }}
+function Register-ScheduledTask {{
+    param($TaskName, $Action, $Trigger, $Principal, $Settings, $Description, [switch]$Force)
+    Note "register $TaskName|$($Principal.UserId)|$($Action.Execute) $($Action.Argument)"
+    if (-not $global:Tasks.ContainsKey($TaskName)) {{ $global:Tasks[$TaskName] = 'Ready' }} }}
+function New-ScheduledTaskTrigger {{ @{{ }} }}
+function New-ScheduledTaskSettingsSet {{ @{{ }} }}
+function New-ScheduledTaskPrincipal {{ param($UserId, $LogonType, $RunLevel)
+    @{{ UserId = $UserId }} }}
+function New-ScheduledTaskAction {{ param($Execute, $Argument, $WorkingDirectory)
+    @{{ Execute = $Execute; Argument = $Argument }} }}
+function Start-Sleep {{ }}
+function Get-CimInstance {{ param($ClassName)
+    if ($ClassName -eq 'Win32_ComputerSystem') {{
+        return @{{ Manufacturer = '{maker}'; Model = 'OMEN' }} }}
+    if ($ClassName -ne 'Win32_Process') {{ throw "asked for $ClassName" }}
+    if ($global:Process) {{
+        [pscustomobject]@{{ Name = 'pythonw.exe'; ProcessId = 77
+            ExecutablePath = "$env:ProgramFiles/RGB-Hub\python\pythonw.exe" }} }}
+    [pscustomobject]@{{ Name = 'pythonw.exe'; ProcessId = 78
+        ExecutablePath = "$env:KONFUSION_USER_PROFILE" +
+            "\AppData\Local\Programs\RGB-Hub\python\pythonw.exe" }} }}
+function Stop-Process {{ param($Id, [switch]$Force, $ErrorAction) Note "end process $Id" }}
+function icacls.exe {{ Note "icacls $args"; $global:LASTEXITCODE = 0 }}
+function sc.exe {{ Note "sc $args"; $global:LASTEXITCODE = 0 }}
+function Get-AppxPackage {{ param([switch]$AllUsers, $Name) @{{ PackageFullName = "$Name-1" }} }}
+function Get-AppxProvisionedPackage {{ param([switch]$Online)
+    @{{ DisplayName = 'AD2F1837.OMENCommandCenter'; PackageName = 'omen-p' }} }}
+function Remove-AppxPackage {{ param($Package, [switch]$AllUsers) Note "remove $Package" }}
+function Remove-AppxProvisionedPackage {{ param([switch]$Online, $PackageName)
+    Note "remove $PackageName" }}
+function Get-ItemProperty {{ [pscustomobject]@{{ Start = 2; DelayedAutostart = 1 }} }}
+function Invoke-WebRequest {{ param($Uri, $OutFile, [switch]$UseBasicParsing)
+    Note "download $Uri"; Copy-Item -LiteralPath '{python}' -Destination $OutFile }}
+New-PSDrive -Name HKLM -PSProvider FileSystem -Root '{registry}' -Scope Global | Out-Null
+& '{script}' -UserSid '{sid}'
+exit $LASTEXITCODE
+"""
+# Linux' PowerShell knows no accounts: these are given, in the copies that run here.
+ACCOUNTS = {
+    "New-Object Security.Principal.WindowsPrincipal("
+    "[Security.Principal.WindowsIdentity]::GetCurrent())": (
+        "[pscustomobject]@{} | Add-Member -PassThru ScriptMethod IsInRole { $true }"
+    ),
+    "New-Object Security.Principal.SecurityIdentifier($found.SID)": (
+        "[pscustomobject]@{} | Add-Member -PassThru ScriptMethod Translate "
+        '{ @{ Value = "account of $env:KONFUSION_USER_SID" } }'
+    ),
+}
 
 
-def test_konfusions_setup_items_run_the_trees_finish_setup():
-    setup = code(WINDOWS / "konfusion-setup.ps1")
-    refresh = code(WINDOWS / "konfusion-refresh.ps1")
-    assert "$PSScriptRoot\\finish-setup.ps1" in setup and "-FirstInstall -Managed" in setup
-    assert "$PSScriptRoot\\finish-setup.ps1" in refresh and "-HelperOnly -Managed" in refresh
-    remove = code(WINDOWS / "konfusion-remove.ps1")
-    assert "$PSScriptRoot\\uninstall.ps1" in remove and "-Managed" in remove
+class WindowsPc:
+    """The verified tree, a Program Files and an owner's folder, and one admin item run as
+    Konfusion's admin helper runs it: its arguments, its environment, nothing to answer."""
+
+    def __init__(self, tmp_path):
+        self.tmp = tmp_path
+        self.tree = tmp_path / "admin/trees/rgb hub"
+        for folder in ("helper", "install/windows"):
+            shutil.copytree(REPO / folder, self.tree / folder)
+        for path in (self.tree / "install/windows").glob("*.ps1"):
+            text = path.read_text()
+            for real, given in ACCOUNTS.items():
+                text = text.replace(real, given)
+            path.write_text(text)
+        self.python = tmp_path / "python.zip"
+        with zipfile.ZipFile(self.python, "w") as zf:
+            zf.writestr("pythonw.exe", "python.org's")
+            zf.writestr("python313._pth", "python313.zip\r\n.\r\n#import site\r\n")
+        pins = json.loads((WINDOWS / "pins.json").read_text())
+        pins["python"]["sha256"] = hashlib.sha256(self.python.read_bytes()).hexdigest()
+        self.url = pins["python"]["url"]
+        (self.tree / "install/windows/pins.json").write_text(json.dumps(pins))
+        self.program = tmp_path / "Program Files/RGB-Hub"
+        self.program.parent.mkdir()
+        self.profile = tmp_path / "Users/J Ü"
+        for name in ("Local/Programs/RGB-Hub/current.txt", "Local/rgbhub/ram-key"):
+            (self.profile / "AppData" / name).parent.mkdir(parents=True)
+            (self.profile / "AppData" / name).write_text("the owner's")
+        for name in SERVICES:
+            folder = tmp_path / "registry/SYSTEM/CurrentControlSet/Services" / name
+            folder.mkdir(parents=True)
+        for name in ("work", "home"):
+            (tmp_path / "admin" / name).mkdir()
+        self.tasks = {}
+
+    def env(self):
+        given = {
+            "PATH": "/usr/bin:/bin",
+            "PSModulePath": "",
+            "LANG": "C.UTF-8",
+            "KONFUSION_ELEVATED": "1",
+            "KONFUSION_USER": "J Ü",
+            "KONFUSION_USER_SID": SID,
+            "KONFUSION_USER_PROFILE": str(self.profile),
+            "KONFUSION_SOURCE": "rgbhub",
+            "ProgramFiles": str(self.program.parent),
+            "OS": "Windows_NT",
+        }
+        home = self.tmp / "admin/home"
+        given |= dict.fromkeys(("HOME", "USERPROFILE"), str(home))
+        given |= dict.fromkeys(("TEMP", "TMP", "TMPDIR"), str(self.tmp / "admin/work"))
+        given |= {"APPDATA": f"{home}/AppData/Roaming", "LOCALAPPDATA": f"{home}/AppData/Local"}
+        return {name: given.get(name, f"/not used/{name}") for name in RUNNER_ENV}
+
+    def item(self, name, stuck=False, process=False, maker="HP", **env):
+        """-> (exit code, what it said, what it did)"""
+        calls = self.tmp / "calls"
+        calls.write_text("")
+        running = self.tmp / "run.ps1"
+        running.write_text(
+            WINDOWS_COMMANDS.format(
+                tasks="; ".join(f"'{n}' = '{state}'" for n, state in self.tasks.items()),
+                stuck=str(stuck).lower(),
+                process=str(stuck or process).lower(),
+                calls=calls,
+                maker=maker,
+                python=self.python,
+                registry=self.tmp / "registry",
+                script=self.tree / f"install/windows/konfusion-{name}.ps1",
+                sid=SID,
+            )
+        )
+        before = self.files(self.profile)
+        done = subprocess.run(
+            [shutil.which("pwsh"), "-NoProfile", "-NonInteractive", "-File", str(running)],
+            cwd=self.tree,
+            env=self.env() | env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        # Nothing is ever written with full rights where the owner could have put a link.
+        assert self.files(self.profile) == before
+        return done.returncode, done.stdout + done.stderr, calls.read_text().splitlines()
+
+    @staticmethod
+    def files(folder):
+        return {
+            p.relative_to(folder).as_posix(): p.read_bytes()
+            for p in sorted(folder.rglob("*"))
+            if p.is_file()
+        }
+
+
+def of(verb, did):
+    return [x for x in did if x.startswith(f"{verb} ")]
+
+
+@pytest.fixture
+def windows_pc(tmp_path):
+    return WindowsPc(tmp_path)
+
+
+@needs_pwsh
+def test_windows_setup_item_installs_only_what_needs_admin_rights(windows_pc):
+    pc = windows_pc
+    code, said, did = pc.item("setup")
+    assert code == 0, said
+    python = f"{pc.program}\\python\\pythonw.exe -I"
+    helper = f'"{pc.program}\\helper\\rgbhub_ram_helper_windows.py"'
+    # The RAM helper's task and no other: Konfusion starts and updates the hub itself.
+    assert len(of("register", did)) == 1
+    assert of("register", did)[0].startswith(
+        f"register RGB-Hub RAM|account of {SID}|{python} {helper}"
+    )
+    assert of("start", did) == ["start RGB-Hub RAM"]
+    assert of("download", did) == [f"download {pc.url}"]
+    assert (pc.program / "python/pythonw.exe").read_text() == "python.org's"
+    installed = pc.files(pc.program)
+    helper_files = {f"helper/{p.name}" for p in (REPO / "helper").glob("*.py")}
+    assert helper_files <= set(installed)
+    for name in helper_files | {"install/windows/finish-setup.ps1"}:
+        assert installed[name] == (pc.tree / name).read_bytes()
+    # What it runs later is all there, and what only Konfusion runs is not.
+    assert "install/windows/ram-task.ps1" in installed
+    assert not [n for n in installed if "konfusion-" in n or n.endswith("/install.ps1")]
+    assert "remove AD2F1837.OMENCommandCenter-1" in did and "remove omen-p" in did
+    for service in SERVICES:
+        assert f"sc config {service} start= disabled" in did
+    assert set(json.loads(installed["disabled-services.json"])) == set(SERVICES)
+
+
+@needs_pwsh
+def test_windows_refresh_item_brings_the_helper_and_nothing_else(windows_pc):
+    pc = windows_pc
+    assert pc.item("setup")[0] == 0
+    (pc.program / "helper/rgbhub_ram_helper_windows.py").write_text("# older\n")
+    pc.tasks = {"RGB-Hub RAM": "Running"}
+    code, said, did = pc.item("refresh")
+    assert code == 0, said
+    name = "helper/rgbhub_ram_helper_windows.py"
+    assert (pc.program / name).read_bytes() == (pc.tree / name).read_bytes()
+    assert [x.split("|")[0] for x in of("register", did)] == ["register RGB-Hub RAM"]
+    assert did.index("stop RGB-Hub RAM") < did.index("start RGB-Hub RAM")
+    assert not of("download", did) and not of("remove", did) and not of("sc", did)
+
+
+@needs_pwsh
+@pytest.mark.parametrize("name", ["setup", "refresh"])
+def test_windows_setup_items_refuse_a_vm_and_anyone_but_the_admin_helper(windows_pc, name):
+    pc = windows_pc
+    assert pc.item(name, maker="QEMU")[::2] == (1, [])
+    assert pc.item(name, KONFUSION_ELEVATED="")[::2] == (2, [])
+    assert not pc.program.exists()
+
+
+@needs_pwsh
+def test_windows_remove_item_takes_away_what_setup_installed(windows_pc):
+    pc = windows_pc
+    assert pc.item("setup")[0] == 0
+    pc.tasks = {"RGB-Hub RAM": "Running"}
+    code, said, did = pc.item("remove")
+    assert code == 0, said
+    assert not pc.program.exists()
+    assert of("unregister", did) == ["unregister RGB-Hub RAM"]
+    for service in SERVICES:
+        assert f"sc config {service} start= delayed-auto" in did
+    assert not of("end process", did)  # not the hub either: it is Konfusion's
+    assert pc.item("remove")[0] == 0  # nothing there: nothing to do
+
+
+@needs_pwsh
+def test_windows_retire_item_removes_the_two_standalone_tasks_only(windows_pc):
+    pc = windows_pc
+    pc.tasks = dict.fromkeys(OURS, "Running")
+    code, said, did = pc.item("retire-tasks")
+    assert code == 0, said
+    assert sorted(of("unregister", did)) == ["unregister RGB-Hub", "unregister RGB-Hub update"]
+    assert "stop RGB-Hub RAM" not in did
+    pc.tasks = {"RGB-Hub RAM": "Running"}
+    assert pc.item("retire-tasks")[::2] == (0, [])
+
+
+@needs_pwsh
+def test_windows_ram_restart_item_restarts_the_ram_task_only(windows_pc):
+    pc = windows_pc
+    pc.tasks = {"RGB-Hub": "Running", "RGB-Hub RAM": "Running"}
+    code, said, did = pc.item("ram-restart")
+    assert (code, did) == (0, ["stop RGB-Hub RAM", "start RGB-Hub RAM"]), said
+    pc.tasks = {"RGB-Hub": "Running"}
+    code, said, did = pc.item("ram-restart")
+    assert code == 1 and "RGB-Hub RAM" in said and did == []
+
+
+@needs_pwsh
+@pytest.mark.parametrize("name", ["ram-restart", "refresh", "remove"])
+def test_a_ram_helper_that_does_not_stop_is_said_and_never_ended_by_force(windows_pc, name):
+    """It may be writing to the RAM."""
+    pc = windows_pc
+    assert pc.item("setup")[0] == 0
+    pc.tasks = {"RGB-Hub RAM": "Running"}
+    code, said, did = pc.item(name, stuck=True)
+    assert code == 1 and "still running" in said and "restarted" not in said.lower()
+    assert "stop RGB-Hub RAM" in did
+    assert not of("start", did) and not of("end process", did) and not of("unregister", did)
+    assert (pc.program / "helper/rgbhub_ram_helper_windows.py").is_file()
+
+
+@needs_pwsh
+def test_windows_remove_item_leaves_a_helper_alone_that_outlived_its_task(windows_pc):
+    pc = windows_pc
+    assert pc.item("setup")[0] == 0
+    code, said, did = pc.item("remove", process=True)
+    assert code == 1 and "still running" in said and "Nothing was removed" in said
+    assert not of("end process", did) and not of("unregister", did) and not of("sc", did)
+    assert (pc.program / "helper/rgbhub_ram_helper_windows.py").is_file()
+
+
+def test_the_wait_for_the_ram_helper_is_written_once():
+    stops = [
+        p.name
+        for p in WINDOWS.glob("*.ps1")
+        if re.search(r"Milliseconds 500|Start-ScheduledTask -TaskName \$RamTask", code(p))
+    ]
+    assert stops == ["ram-task.ps1"]
 
 
 @needs_pwsh
@@ -487,15 +709,6 @@ def test_managed_admin_parts_come_from_the_tree_and_the_helper_goes_last(tmp_pat
     assert layout.privileged_changes(None, tree) == []
 
 
-def test_managed_installer_for_windows_uses_the_tree_and_the_pins():
-    text = code(WINDOWS / "konfusion-install.ps1")
-    assert '. "$PSScriptRoot\\install.ps1"' in text and "pins.json" in text
-    assert "--managed --tree" in text and "$env:KONFUSION_COMMIT" in text
-    assert "UTF8" in text  # what Konfusion reads it as
-    assert "settings.json" not in text and "github" not in text.lower()
-    assert "WriteAllBytes" in text and "ram-key" in text
-
-
 @needs_pwsh
 def test_managed_installer_for_windows_runs_the_trees_code(tmp_path):
     """With stand-ins for Python (a script) and Windows; paths with a space and an umlaut."""
@@ -516,11 +729,11 @@ def test_managed_installer_for_windows_runs_the_trees_code(tmp_path):
     pins["pip"]["sha256"] = hashlib.sha256(b"pip").hexdigest()
     (tree / "install/windows/pins.json").write_text(json.dumps(pins))
 
-    def run(maker="HP", commit=A):
+    def run(maker="HP", commit=A, download="throw 'no network'"):
         script = tree / "install/windows/konfusion-install.ps1"
         command = (
             f"function Get-CimInstance {{ @{{ Manufacturer = '{maker}'; Model = 'OMEN' }} }}; "
-            "function Invoke-WebRequest { throw 'no network' }; "
+            f"function Invoke-WebRequest {{ param($Uri, $OutFile) {download} }}; "
             f"& '{script}'; exit $LASTEXITCODE"
         )
         return subprocess.run(
@@ -547,7 +760,10 @@ def test_managed_installer_for_windows_runs_the_trees_code(tmp_path):
     (root / "python/pythonw.exe").unlink()  # no Python, and none to be had
     done = run()
     assert done.returncode == 1 and "no network" in done.stdout
-    assert not log.exists()
+    done = run(download="Set-Content -LiteralPath $OutFile -Value 'not the pinned one'")
+    assert done.returncode == 1 and "checksum differs" in done.stdout
+    assert not log.exists() and not (root / "python/pythonw.exe").exists()
+    assert not list(local.rglob("settings.json"))
 
 
 # ---- the Ubuntu installer and OpenRGB ----------------------------------------------------------
@@ -577,6 +793,84 @@ def test_install_py_runs_the_trees_own_updater(tmp_path):
     assert done.returncode == 2
 
 
+@pytest.fixture
+def installed(tmp_path):
+    """RGB Hub as Ubuntu has it: the package in the venv's site-packages (pip copies it
+    there), started through `current`; and an openrgb that only notes that it ran."""
+    version = tmp_path / "rgbhub/versions" / A
+    shutil.copytree(REPO / "install", version / "install")
+    venv = version / ".venv"
+    site = venv / "lib" / f"python3.{sys.version_info[1]}" / "site-packages"
+    shutil.copytree(
+        REPO / "service/rgbhub", site / "rgbhub", ignore=shutil.ignore_patterns("__pycache__")
+    )
+    (venv / "bin").mkdir()
+    (venv / "bin/python").symlink_to(Path(sys.executable).resolve())
+    (venv / "pyvenv.cfg").write_text(f"home = {Path(sys.executable).resolve().parent}\n")
+    (tmp_path / "rgbhub/current").symlink_to(f"versions/{A}")
+    program = tmp_path / "openrgb"
+    names = json.dumps({"Detectors": {"detectors": {f"Detector {i}": True for i in range(200)}}})
+    program.write_text(
+        f'#!/bin/sh\necho "$*" >> \'{tmp_path}/scans\'\n[ -n "$LEARNS_NOTHING" ] && exit 0\n'
+        f"printf '%s' '{names}' > \"$2/OpenRGB.json\"\n"
+    )
+    program.chmod(0o755)
+    env = {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "OPENRGB": str(program)}
+    return tmp_path, env
+
+
+def ask_how(home):
+    """The words the log of the OpenRGB server gets, from the installed package itself."""
+    ask = (
+        "from pathlib import Path; from rgbhub.platforms.linux import openrgb; "
+        f"print(openrgb.how_to_scan(Path({str(home / 'cfg dir')!r})))"
+    )
+    python = home / "rgbhub/current/.venv/bin/python"
+    done = subprocess.run([python, "-I", "-c", ask], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+def answer(command, env, words):
+    """Run a command as in a terminal, and type `words`."""
+    main, terminal = pty.openpty()
+    try:
+        os.write(main, words.encode() + b"\n")
+        return subprocess.run(
+            command, env=env, stdin=terminal, capture_output=True, text=True, timeout=60
+        )
+    finally:
+        os.close(main)
+        os.close(terminal)
+
+
+def test_the_scan_is_one_command_that_is_really_there(installed):
+    home, env = installed
+    said = ask_how(home).strip().splitlines()
+    command = shlex.split(said[-1])
+    assert command[0] == "bash" and Path(command[1]).is_file()
+    # Through `current`, so that it is still right after an update.
+    assert command[1] == f"{home}/rgbhub/current/install/openrgb-detector-scan.sh"
+    assert not {"&&", ";", "|"} & set(command)
+
+    folder, scans = home / "cfg dir", home / "scans"
+    folder.mkdir()
+    assert answer(command, env, "no").returncode != 0 and not scans.exists()
+    done = answer(command, env, "scan")
+    assert done.returncode == 0, done.stderr
+    assert len(scans.read_text().splitlines()) == 1
+    # All of it is done then: every other detector off, and this OpenRGB remembered.
+    assert openrgb.why_unsafe_to_start(folder, env["OPENRGB"]) is None
+
+
+def test_a_scan_that_learned_nothing_is_said(installed):
+    home, env = installed
+    command = shlex.split(ask_how(home).strip().splitlines()[-1])
+    done = answer(command, env | {"LEARNS_NOTHING": "1"}, "scan")
+    assert done.returncode != 0 and "case lights stay off" in done.stderr
+    assert openrgb.why_unsafe_to_start(home / "cfg dir", env["OPENRGB"])
+
+
 def test_openrgb_run_does_checks_then_execs(tmp_path, monkeypatch, capsys):
     folder = tmp_path / ".config/rgbhub/openrgb"
     seed = tmp_path / ".config/OpenRGB/OpenRGB.json"
@@ -595,6 +889,8 @@ def test_openrgb_run_does_checks_then_execs(tmp_path, monkeypatch, capsys):
     assert openrgb.run() != 0 and started == []
     said = capsys.readouterr().err
     assert "openrgb-detector-scan.sh" in said and "install-user.sh" not in said
+    assert "only the case lights" in said.lower()
+    assert "can jam the RAM lights" in said and "until you restart the PC" in said
 
     openrgb.record_program(folder, str(program))
     openrgb.run()

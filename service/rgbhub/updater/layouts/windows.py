@@ -42,7 +42,7 @@ from pathlib import Path, PureWindowsPath
 from rgbhub.updater import MANAGED, RestartPutOff, UpdateError, is_sha, konfusion
 from rgbhub.updater.files import replace_if_different
 from rgbhub.updater.stable import refresh_updater_copy
-from rgbhub.updater.store import _safe_parts
+from rgbhub.updater.store import Store, _safe_parts
 
 log = logging.getLogger("rgbhub.updater")
 
@@ -383,6 +383,8 @@ class WindowsLayout:
         else:
             wanted = windows_requirements(version)
             active = self.current_commit()
+            if active and version == Store(self.root).beside(active):
+                active = None  # made again because it is damaged: its libraries may be too
             have = self.root / "versions" / active / "site-packages" if active else None
             if have is not None and have.is_dir() and self._same_libraries(have.parent, wanted):
                 shutil.copytree(have, partial)

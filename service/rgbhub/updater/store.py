@@ -214,38 +214,52 @@ class Store:
         return self.downloads / f"{check_sha(sha)}.zip"
 
     def clean_partials(self) -> None:
-        """Delete what an interrupted run left: half-unpacked versions and downloads."""
+        """Delete what an interrupted run left: unfinished versions and downloads."""
         if self.versions.is_dir():
             for p in self.versions.iterdir():
-                if p.name.startswith(".") and p.name.endswith((".partial", ".old")):
+                if p.name.startswith(".") and p.name.endswith((".partial", ".old", ".new")):
                     log.info("removing unfinished %s", p.name)
                     _remove(p)
         if self.downloads.is_dir():
             for p in self.downloads.iterdir():
                 _remove(p)
 
-    def set_aside(self, sha: str) -> None:
-        """Move the folder of `sha` out of the way while it is made again. It comes back
-        with put_back(), also in a later run (an ended one leaves it)."""
-        os.rename(self.version_dir(sha), self.versions / f".{sha}.aside")
+    def beside(self, sha: str) -> Path:
+        """Where a version is made again while the folder of `sha` stays in use."""
+        return self.versions / f".{check_sha(sha)}.new"
 
-    def put_back(self) -> None:
+    def swap_in(self, sha: str) -> None:
+        """Put the finished beside(sha) in place of the folder of `sha`. If it cannot be
+        moved (Windows: a file in it is held open) it stays, and OSError is raised."""
+        final, aside = self.version_dir(sha), self.versions / f".{sha}.aside"
+        if final.exists():
+            _remove(aside)
+            os.rename(final, aside)
+        try:
+            os.rename(self.beside(sha), final)
+        except OSError:
+            self.finish_swaps()
+            raise
+        _remove(aside)
+
+    def finish_swaps(self) -> None:
+        """After a swap_in that was ended midway: the old folder comes back, unless the
+        new one is in place."""
         for aside in self.versions.glob(".*.aside"):
-            sha = aside.name.split(".")[1]
-            if is_sha(sha):
-                _remove(self.version_dir(sha))
-                os.rename(aside, self.version_dir(sha))
+            final = self.versions / aside.name.split(".")[1]
+            if final.exists():
+                _remove(aside)
+            else:
+                os.rename(aside, final)
 
-    def drop_aside(self, sha: str) -> None:
-        _remove(self.versions / f".{sha}.aside")
-
-    def unpack(self, zip_path: Path, sha: str) -> Path:
-        """Unpack the GitHub zip of `sha` into `versions/<sha>/` and return that folder.
+    def unpack(self, zip_path: Path, sha: str, final: Path | None = None) -> Path:
+        """Unpack the GitHub zip of `sha` into `versions/<sha>/` (or `final`, in the same
+        folder) and return that folder.
 
         The zip is untrusted: absolute paths, `..`, drive letters, symlinks or
         more than one top folder are refused. The zip's single top folder is
         stripped."""
-        final = self.version_dir(sha)
+        final = final or self.version_dir(sha)
         partial = self.versions / f".{sha}.partial"
         self.versions.mkdir(parents=True, exist_ok=True)
         _remove(partial)
