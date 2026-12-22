@@ -44,6 +44,8 @@ SAFE_NAME = re.compile(r"[A-Za-z0-9_.-]+")  # what goes into a GitHub address as
 PRIVILEGED = (("helper", ".py"), ("install/windows", ".ps1"), ("install/windows", ".py"))
 # ...except the installer, which runs with the owner's rights.
 NOT_PRIVILEGED = frozenset({"install.ps1"})
+# ...and Konfusion's, which it runs from the files it checked itself.
+KONFUSIONS = "konfusion-"
 
 
 class Refused(Exception):
@@ -83,7 +85,9 @@ def privileged_files(version: Path) -> list[str]:
     found = []
     for folder, suffix in PRIVILEGED:
         for path in sorted((Path(version) / folder).glob(f"*{suffix}")):
-            if path.is_file() and not path.is_symlink() and path.name not in NOT_PRIVILEGED:
+            if path.name in NOT_PRIVILEGED or path.name.startswith(KONFUSIONS):
+                continue
+            if path.is_file() and not path.is_symlink():
                 found.append(f"{folder}/{path.name}")
     return found
 

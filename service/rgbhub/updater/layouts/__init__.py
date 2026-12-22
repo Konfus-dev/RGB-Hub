@@ -12,6 +12,12 @@ does nothing at all (Ubuntu: `install-user.sh --dev`). Where the system does not
 start the hub by itself (Windows), it also has `hub_is_back() -> bool`: the hub
 that could not be started when going back runs by now; and `look_for_hub()`,
 called in each run: forget that a hub has to be started if it runs by now.
+
+Ubuntu's and Windows' layouts have a second way of working, `managed`, for a PC where
+Konfusion installs, starts and updates RGB Hub (its marker is in the root): switching
+then leaves out what only the standalone hub needs. For it they also have
+`setup_missing()` (the admin part was never installed, or not to its end) and
+`deactivate()` (no version is active any more; undoes a first install that failed).
 """
 
 from pathlib import Path

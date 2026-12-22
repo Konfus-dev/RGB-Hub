@@ -1,0 +1,44 @@
+# RGB Hub for Konfusion on Windows. @ROOT@ is %LOCALAPPDATA%\Programs\RGB-Hub. The launcher runs
+# the active version; the page is a copy of its page, made when a version is switched to. Written
+# by Konfusion's rgbhub step the first time, and by each version's own installer after that.
+id = "rgbhub"
+name = "RGB Hub"
+description = "Lights and cooler screen of the OMEN PC, and the IQUNIX keyboard's lights"
+dir = '@ROOT@'
+page = "frontends/web/index.html"
+steps = ["rgbhub"]
+admin_item = "rgbhub/setup"
+
+[run]
+kind = "always"
+command.windows = ['@ROOT@\python\pythonw.exe', "launcher.py", "--once"]
+
+[settings]
+file.linux = "~/.config/rgbhub/settings.json"
+file.windows = '%APPDATA%\rgbhub\settings.json'
+format = "json"
+schema = "frontends/web/settings-schema.json"
+
+[status]
+file.linux = "~/.local/state/rgbhub/status.json"
+file.windows = '%LOCALAPPDATA%\rgbhub\status.json'
+
+[files]
+dir.linux = "~/.config/rgbhub/pictures"
+dir.windows = '%APPDATA%\rgbhub\pictures'
+picture_keys = ["lcd-image", "auto-idle-image", "lcd-recent-images"]
+
+# `confirm` and `rollback` run the updater's stable copy: a version that is broken cannot
+# be asked to undo itself.
+[update]
+kind = "git"
+repo = "https://github.com/Konfus-dev/RGB-Hub.git"
+branch = "main"
+allowed_signers = "install/konfusion/allowed_signers"
+signing_start = "install/konfusion/signing-start"
+clone.linux = "~/.local/share/konfusion/sources/rgbhub/repo"
+clone.windows = '%LOCALAPPDATA%\KonfusionSources\rgbhub\repo'
+install.linux = ["python3", "-I", "install/konfusion/install.py"]
+install.windows = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", 'install\windows\konfusion-install.ps1']
+confirm.windows = ['@ROOT@\python\python.exe', "-I", '@ROOT@\updater\run.py', "--platform", "windows", "--confirm"]
+rollback.windows = ['@ROOT@\python\python.exe', "-I", '@ROOT@\updater\run.py', "--platform", "windows", "--rollback"]

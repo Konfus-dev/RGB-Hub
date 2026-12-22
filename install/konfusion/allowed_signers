@@ -1,0 +1,4 @@
+# Public keys allowed to sign Konfusion commits (git allowed-signers format):
+#   <git user.email> namespaces="git" <ssh public key>
+# The signing step prints the line for a PC; adding it here is a signed commit by you.
+63468146+Konfus-dev@users.noreply.github.com namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFVPQbmPplsTSjbZUGFQ4hImkmGsqth5GDRR4+MtwjJE konfusion-signing konfus-OMEN

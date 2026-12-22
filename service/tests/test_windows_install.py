@@ -1319,16 +1319,18 @@ def test_finish_setup_first_install_puts_program_files_in_place_then_checks_with
     assert "[switch]$FirstInstall" in text
     body = text[text.index("function Install-First") :]
     body = body[: body.index("\n}\n")]
+    expand = text[text.index("function Expand-Python") :]
+    body = body.replace("Expand-Python $copy $pins", expand[: expand.index("\n}\n")])
     assert "Get-VersionFolder $Version" in body
     assert "Assert-NoReparse $full -Tree" in body
     assert "verify_update.py" in body
     # Python: never the owner's copy; the zip is copied in, then checked, then unpacked.
     assert "AppRoot" not in body
     assert body.index("Copy-Item -LiteralPath $Zip -Destination $copy") < body.index(
-        "Test-Checksum $copy $pins.python.sha256"
+        "Test-Checksum $Copy $Pins.python.sha256"
     )
-    assert body.index("Test-Checksum $copy") < body.index("Expand-Archive -LiteralPath $copy")
-    assert '. "$PSScriptRoot\\install.ps1"' in body and "Enable-ImportSite" in body
+    assert body.index("Test-Checksum $Copy") < body.index("Expand-PinnedPython $Copy")
+    assert '. "$PSScriptRoot\\install.ps1"' in body
     assert "Stop-ScheduledTask -TaskName 'RGB-Hub RAM'" in body
     # In the main part: Program Files first, then GitHub's admin parts, then the usual setup.
     main = text[text.index("if ($FirstInstall) {\n        if (-not $From)") :]
@@ -1363,14 +1365,15 @@ def install_first_script(program: Path, approot: Path, zip_path: Path, sha256: s
     shutil.copy(INSTALL_PS1, folder / "install.ps1")
     (folder / "pins.json").write_text(json.dumps(pins))
     body = "".join(
-        function(n) for n in ("Test-Reparse", "Assert-NoReparse", "Install-First")
+        function(n) for n in ("Test-Reparse", "Assert-NoReparse", "Expand-Python", "Install-First")
     ).replace("$PSScriptRoot", "$ScriptsFolder")
     return (
         "$ErrorActionPreference = 'Stop'; $PSStyle.OutputRendering = 'PlainText'; "
         "function Say($t) { Write-Host $t }; function Stop-ScheduledTask { }; "
         # (its Windows paths are checked on Windows; here: the folder as given)
         "function Get-VersionFolder($v) { $v }; "
-        f"$ScriptsFolder = '{folder}'; $Program = '{program}'; $AppRoot = '{approot}'; {body}; "
+        f"$ScriptsFolder = '{folder}'; $Program = '{program}'; $AppRoot = '{approot}'; "
+        f"$PythonNote = 'rgbhub-python.txt'; {body}; "
         f"Install-First '{approot}/versions/{A}' '{zip_path}'"
     )
 

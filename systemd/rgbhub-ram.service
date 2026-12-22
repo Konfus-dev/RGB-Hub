@@ -3,6 +3,9 @@
 # rgbhub-ram.socket. See helper/rgbhub_ram_helper.py for what it may do.
 [Unit]
 Description=RGB Hub RAM helper (sets RAM lighting through the BIOS)
+# Restarting the socket restarts a running helper with it; systemd refuses to
+# restart a socket whose service is active on its own.
+PartOf=rgbhub-ram.socket
 
 [Service]
 # A root-owned copy, so the root service never runs code a user can edit.

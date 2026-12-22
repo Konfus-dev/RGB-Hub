@@ -23,6 +23,7 @@ What it does:
 Settings start as the defaults; an existing %APPDATA%\rgbhub\settings.json is
 never touched.
 
+Where Konfusion manages RGB-Hub it says so and stops; -Repair installs it on its own.
 Already installed: it says so and stops (RGB-Hub keeps itself up to date).
 -Repair installs everything again. A setup that stopped at the admin prompt
 is finished by running this again.
@@ -107,18 +108,11 @@ function Enable-ImportSite([string]$Text) {
     return $new
 }
 
-# Dot-sourced (by the tests): only the functions above.
-if ($MyInvocation.InvocationName -eq '.') { return }
-
-# ---- doing it -------------------------------------------------------------------------
-
-function Say([string]$Text) { Write-Host $Text }
-
 function Get-Checked($Part, [string]$Folder, [string]$What) {
     # Download one pinned file into $Folder; it must have the pinned SHA-256.
     $name = ($Part.url -split '/')[-1]
     $path = Join-Path $Folder $name
-    Say "    $What ($name)"
+    Write-Host "    $What ($name)"
     Invoke-WebRequest -UseBasicParsing -Uri $Part.url -OutFile "$path.part"
     Move-Item -Force -LiteralPath "$path.part" -Destination $path
     if (-not (Test-Checksum $path $Part.sha256)) {
@@ -128,18 +122,22 @@ function Get-Checked($Part, [string]$Folder, [string]$What) {
     return $path
 }
 
-function Install-Python($Pins, [string]$Root, [string]$Temp, [string]$Zip) {
-    Say '==> Python and pip'
-    $whl = Get-Checked $Pins.pip $Temp "pip $($Pins.pip.version)"
+function Expand-PinnedPython([string]$Zip, $Pins, [string]$Folder) {
+    # A checked Python download, unpacked into the new $Folder and made ready.
+    Expand-Archive -LiteralPath $Zip -DestinationPath $Folder
+    $pth = Join-Path $Folder $Pins.python.pth
+    Set-Content -LiteralPath $pth -Value (Enable-ImportSite (Get-Content -Raw -LiteralPath $pth)) -Encoding Ascii -NoNewline
+}
+
+function Set-OwnPython([string]$Zip, $Pins, [string]$Root) {
+    # The owner's own Python: $Root\python, in place of one that is there.
     $new = Join-Path $Root 'python.new'
     $old = Join-Path $Root 'python.old'
     $python = Join-Path $Root 'python'
     foreach ($leftover in @($new, $old)) {
         if (Test-Path -LiteralPath $leftover) { Remove-Item -LiteralPath $leftover -Recurse -Force }
     }
-    Expand-Archive -LiteralPath $Zip -DestinationPath $new
-    $pth = Join-Path $new $Pins.python.pth
-    Set-Content -LiteralPath $pth -Value (Enable-ImportSite (Get-Content -Raw -LiteralPath $pth)) -Encoding Ascii -NoNewline
+    Expand-PinnedPython $Zip $Pins $new
     try {
         if (Test-Path -LiteralPath $python) { Rename-Item -LiteralPath $python -NewName 'python.old' }
     } catch {
@@ -148,6 +146,19 @@ function Install-Python($Pins, [string]$Root, [string]$Temp, [string]$Zip) {
     }
     Rename-Item -LiteralPath $new -NewName 'python'
     if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# Dot-sourced (by finish-setup.ps1, konfusion-install.ps1 and the tests): only the functions above.
+if ($MyInvocation.InvocationName -eq '.') { return }
+
+# ---- doing it -------------------------------------------------------------------------
+
+function Say([string]$Text) { Write-Host $Text }
+
+function Install-Python($Pins, [string]$Root, [string]$Temp, [string]$Zip) {
+    Say '==> Python and pip'
+    $whl = Get-Checked $Pins.pip $Temp "pip $($Pins.pip.version)"
+    Set-OwnPython $Zip $Pins $Root
     Copy-Item -Force -LiteralPath $whl -Destination (Join-Path $Root 'pip.whl')
 }
 
@@ -168,9 +179,9 @@ function Install-Version([string]$Repo, [string]$Root) {
 function Invoke-Setup([string]$Version, [string]$User, [string]$PythonZip) {
     Say '==> Setup with admin rights (Windows asks once)'
     $finish = Join-Path $Version 'install\windows\finish-setup.ps1'
-    $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$finish`" -User `"$User`" -FirstInstall -From `"$Version`" -PythonZip `"$PythonZip`""
+    $arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$finish`" -User `"$User`" -FirstInstall -From `"$Version`" -PythonZip `"$PythonZip`""
     try {
-        $process = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -ArgumentList $arguments
+        $process = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList $arguments
     } catch {
         throw 'Setup needs admin rights once (the RAM helper and the scheduled tasks). Run this again and answer Yes.'
     }
@@ -200,6 +211,11 @@ try {
         throw "RGB-Hub expects your folder at $env:SystemDrive\Users\<name>, not $env:USERPROFILE."
     }
 
+    $managed = Join-Path $root 'managed'  # Konfusion's installer puts it there
+    if (-not $Repair -and (Test-Path -LiteralPath $managed)) {
+        Say 'Konfusion manages RGB-Hub on this PC; use Konfusion''s Settings. (-Repair installs it on its own.)'
+        exit 0
+    }
     $tasksThere = @($Tasks | Where-Object { Get-ScheduledTask -TaskName $_ -ErrorAction SilentlyContinue }).Count -eq $Tasks.Count
     $found = Get-InstallState $root $tasksThere
     $steps = Get-Steps $found.State ([bool]$Repair)
@@ -207,6 +223,9 @@ try {
         Say 'RGB-Hub is already installed; it keeps itself up to date. (-Repair installs it again.)'
         exit 0
     }
+
+    # From here on this PC's RGB-Hub updates itself, also where Konfusion did so before.
+    Remove-Item -Force -LiteralPath $managed -ErrorAction SilentlyContinue
 
     $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
     $version = $found.Version

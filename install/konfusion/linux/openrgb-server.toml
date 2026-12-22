@@ -1,0 +1,11 @@
+# The OpenRGB server RGB Hub talks to for the case lights, with every hardware detector but the
+# case lights' off. It does not start if that is not certain: see platforms/linux/openrgb.py.
+id = "openrgb-server"
+name = "OpenRGB server (case lights)"
+description = "Lets RGB Hub set the case lights; listens on this computer only"
+dir = '@ROOT@/current'
+steps = ["rgbhub"]
+
+[run]
+kind = "always"
+command.linux = ['@ROOT@/current/.venv/bin/python', "-m", "rgbhub.platforms.linux.openrgb", "--run"]

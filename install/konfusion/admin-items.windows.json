@@ -1,0 +1,35 @@
+[
+  {
+    "id": "rgbhub/setup",
+    "title": "RGB Hub: install its RAM-lights helper, and remove OMEN Gaming Hub",
+    "kind": "script",
+    "script": "install/windows/konfusion-setup.ps1",
+    "note": "HP's OMEN and analytics services are switched off; removing RGB Hub switches them on again",
+    "timeout": 1800
+  },
+  {
+    "id": "rgbhub/refresh",
+    "title": "RGB Hub: update its RAM-lights helper",
+    "kind": "script",
+    "script": "install/windows/konfusion-refresh.ps1",
+    "timeout": 1800
+  },
+  {
+    "id": "rgbhub/retire-tasks",
+    "title": "RGB Hub: remove its old start and update tasks (Konfusion does that now)",
+    "kind": "script",
+    "script": "install/windows/konfusion-retire-tasks.ps1"
+  },
+  {
+    "id": "rgbhub/ram-restart",
+    "title": "RGB Hub: restart its RAM-lights helper",
+    "kind": "script",
+    "script": "install/windows/konfusion-ram-restart.ps1"
+  },
+  {
+    "id": "rgbhub/remove",
+    "title": "RGB Hub: remove its RAM-lights helper, and switch HP's OMEN services on again",
+    "kind": "script",
+    "script": "install/windows/konfusion-remove.ps1"
+  }
+]

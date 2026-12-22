@@ -1,0 +1,29 @@
+[
+  {
+    "id": "rgbhub/setup",
+    "title": "RGB Hub: let it use the cooler screen and keyboard, and install its RAM-lights helper",
+    "kind": "script",
+    "script": "install/konfusion/root-setup.sh",
+    "timeout": 3600
+  },
+  {
+    "id": "rgbhub/refresh",
+    "title": "RGB Hub: update its RAM-lights helper and device access",
+    "kind": "script",
+    "script": "install/konfusion/root-refresh.sh",
+    "timeout": 600
+  },
+  {
+    "id": "rgbhub/ram-restart",
+    "title": "RGB Hub: restart its RAM-lights helper",
+    "kind": "argv",
+    "argv": ["systemctl", "restart", "rgbhub-ram.socket"]
+  },
+  {
+    "id": "rgbhub/remove",
+    "title": "RGB Hub: remove its RAM-lights helper and device access",
+    "kind": "script",
+    "script": "install/konfusion/root-remove.sh",
+    "note": "OpenRGB stays, and so does the rule that keeps programs off the RAM's bus"
+  }
+]

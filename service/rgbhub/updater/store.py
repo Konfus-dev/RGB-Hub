@@ -111,6 +111,13 @@ class Store:
             state["bad"] = (state["bad"] + [sha])[-MAX_BAD:]
         self.save(state)
 
+    def forgive(self, sha: str) -> None:
+        """Not bad after all: installed on purpose, or seen working."""
+        state = self.load()
+        if sha in state["bad"]:
+            state["bad"] = [s for s in state["bad"] if s != sha]
+            self.save(state)
+
     def set_pending(self, sha: str, from_sha: str) -> None:
         """Record that `sha` is about to be activated and has not passed its health check."""
         state = self.load()
@@ -146,18 +153,20 @@ class Store:
     # ---- one run at a time ----------------------------------------------------
 
     @contextmanager
-    def locked(self, foreign: bool = False):
+    def locked(self, foreign: bool = False, alive=None):
         """Yield True while holding `update.lock`, False if another run holds it.
 
         `foreign`: the lock may be one Windows left and this runs on Ubuntu with
         Windows switched off, so its pid means nothing here and any lock is stale.
+        `alive`: tells whether a process runs, for Windows, where this has no way of
+        its own to ask.
 
         The lock holds the owner's pid. It is stale when that process is gone
         (POSIX) or, on Windows where that is awkward to check without extra
         modules, when it is older than two hours."""
         lock = self.root / "update.lock"
         self.root.mkdir(parents=True, exist_ok=True)
-        stale = foreign or self._lock_is_stale(lock)
+        stale = foreign or self._lock_is_stale(lock, alive)
         got = self._try_lock(lock) or (stale and self._retake(lock))
         try:
             yield got
@@ -181,7 +190,7 @@ class Store:
         return self._try_lock(lock)
 
     @staticmethod
-    def _lock_is_stale(lock: Path) -> bool:
+    def _lock_is_stale(lock: Path, alive=None) -> bool:
         try:
             age = time.time() - lock.stat().st_mtime
             text = lock.read_text(encoding="ascii", errors="replace").strip()
@@ -189,7 +198,9 @@ class Store:
             return True
         except OSError:
             return False
-        if _IS_WINDOWS or not text.isdigit():
+        if alive is not None and text.isdigit() and not alive(int(text)):
+            return True
+        if alive is not None or _IS_WINDOWS or not text.isdigit():
             return age > LOCK_STALE_S
         try:
             os.kill(int(text), 0)
@@ -212,6 +223,21 @@ class Store:
         if self.downloads.is_dir():
             for p in self.downloads.iterdir():
                 _remove(p)
+
+    def set_aside(self, sha: str) -> None:
+        """Move the folder of `sha` out of the way while it is made again. It comes back
+        with put_back(), also in a later run (an ended one leaves it)."""
+        os.rename(self.version_dir(sha), self.versions / f".{sha}.aside")
+
+    def put_back(self) -> None:
+        for aside in self.versions.glob(".*.aside"):
+            sha = aside.name.split(".")[1]
+            if is_sha(sha):
+                _remove(self.version_dir(sha))
+                os.rename(aside, self.version_dir(sha))
+
+    def drop_aside(self, sha: str) -> None:
+        _remove(self.versions / f".{sha}.aside")
 
     def unpack(self, zip_path: Path, sha: str) -> Path:
         """Unpack the GitHub zip of `sha` into `versions/<sha>/` and return that folder.

@@ -20,9 +20,10 @@ apt=yes
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(dirname "$here")"
 
-# Who is installing? (works with both sudo and pkexec)
+# Who is installing? (works with sudo, pkexec and Konfusion's admin helper)
 user="${SUDO_USER:-}"
 [[ -z "$user" && -n "${PKEXEC_UID:-}" ]] && user="$(id -un "$PKEXEC_UID")"
+[[ -z "$user" ]] && user="${KONFUSION_USER:-}"
 if [[ -z "$user" || "$user" == root ]]; then
     echo "Could not tell which user this is for. Run it with sudo from your own account." >&2
     exit 1

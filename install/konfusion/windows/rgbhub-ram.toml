@@ -1,0 +1,18 @@
+# RGB Hub's small helper with admin rights: Konfusion only watches it, the system starts it.
+id = "rgbhub-ram"
+name = "RGB Hub: RAM lights helper"
+description = "Sets the RAM lights through the BIOS, for RGB Hub"
+dir = '@ROOT@'
+steps = ["rgbhub"]
+admin_item = "rgbhub/setup"
+
+[run]
+kind = "watch"
+watch.windows = 'task:\RGB-Hub RAM'
+interval = 300
+
+[[actions]]
+id = "restart"
+label = "Restart the RAM lights helper"
+admin = true
+item = "rgbhub/ram-restart"

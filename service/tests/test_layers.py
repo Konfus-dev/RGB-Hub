@@ -52,4 +52,4 @@ def test_repo_root_lookups_resolve():
         for number, text in pattern.findall(source.read_text(encoding="utf-8")):
             found += 1
             assert (source.parents[int(number)] / text).exists(), (source, number, text)
-    assert found == 1  # batocera's RAM_HELPER: the scan sees them
+    assert found == 2  # batocera's RAM_HELPER, openrgb.py's scan script: the scan sees them

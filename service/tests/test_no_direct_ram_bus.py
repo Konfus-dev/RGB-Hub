@@ -377,6 +377,9 @@ def test_reaching_the_rest_of_fcntl_is_noticed(trick):
 # Every place in the Python code that starts another program, and why it is safe.
 ALLOWED_PROGRAMS = {
     "service/rgbhub/platforms/gnome/gnome_migrate.py": "dconf dump: reads old settings",
+    "service/rgbhub/platforms/linux/openrgb.py": (
+        "becomes the OpenRGB server, after the checks of --check-program (Konfusion)"
+    ),
     "service/rgbhub/platforms/linux/ram.py": "dmidecode -t 17: the BIOS's memory table, no bus",
     "install/enable-gnome-extension.py": "gsettings get/set org.gnome.shell (installer)",
     "helper/rgbhub_ram_helper_windows.py": "Windows PowerShell: HP's BIOS WMI method, no bus",
@@ -414,6 +417,18 @@ def test_python_starts_only_the_listed_programs():
         "".join(dict(FILES)[name] for name in ALLOWED_PROGRAMS),
     )
     assert len(commands) == 4
+
+
+def test_openrgb_is_started_from_python_in_one_place_after_the_checks():
+    text = dict(FILES)["service/rgbhub/platforms/linux/openrgb.py"]
+    assert STARTS_PROGRAM.findall(text) == ["os.execv"]
+    body = text[text.index("def run() -> int:") :]
+    check = body.index("reason = why_unsafe_to_start(folder, PROGRAM, how_to_scan(folder))")
+    refuse = body.index(
+        "    if reason:\n        print(reason, file=sys.stderr)\n        return 1\n"
+    )
+    assert check < refuse < body.index("os.execv(PROGRAM, [PROGRAM, *options])")
+    assert '"--noautoconnect", "--config", str(folder)]' in body  # never its global config
 
 
 def test_the_windows_platform_starts_only_its_own_programs():

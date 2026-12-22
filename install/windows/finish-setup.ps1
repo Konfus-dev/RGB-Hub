@@ -38,6 +38,16 @@ Everything goes to %LOCALAPPDATA%\rgbhub\setup.log.
     finish-setup.ps1 -User <name> -HelperOnly
         registers the tasks again and restarts the RAM helper
 
+    finish-setup.ps1 -Managed -FirstInstall | -Managed -HelperOnly
+        Konfusion's (konfusion-setup.ps1, konfusion-refresh.ps1), run by its
+        admin helper from a folder only administrators can change, with the
+        files of a commit whose signature it checked. So everything comes from
+        that folder (Python: the download pinned there), nothing from the
+        owner's folders, and nothing is written into those. The owner is the
+        one the admin helper names. Only the RGB-Hub RAM task is made:
+        Konfusion starts and updates the hub. -FirstInstall also removes OMEN
+        Gaming Hub and switches off HP's services
+
 It never follows a link or junction in the owner's folders (they could point
 anywhere, and this runs with full rights): it stops if it finds one.
 Inside a virtual machine (the WinBridge VM boots this same Windows) it does
@@ -46,7 +56,8 @@ nothing at all.
 Written for Windows PowerShell 5.1 (part of Windows 11); ASCII only.
 #>
 param(
-    [Parameter(Mandatory = $true)][string]$User,
+    [string]$User,
+    [switch]$Managed,
     [switch]$HelperOnly,
     [switch]$FirstInstall,
     [string]$From,
@@ -55,13 +66,26 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+if (-not $Managed -and -not $User) {
+    Write-Host 'finish-setup.ps1 needs -User <folder name under C:\Users>.'
+    exit 1
+}
+
 if ((Get-CimInstance Win32_ComputerSystem).Manufacturer -match 'QEMU') {
+    if ($Managed) {
+        Write-Host 'This is a virtual machine: the lights and the RAM belong to the real PC. Nothing was done.'
+        exit 1  # so that Konfusion does not take it for done on the real PC
+    }
     exit 0  # the lights and the RAM belong to the real PC
 }
 
 $Program = Join-Path $env:ProgramFiles 'RGB-Hub'
 $Staging = Join-Path $Program 'staging'
-$UserHome = Join-Path $env:SystemDrive "Users\$User"
+$UserHome = if ($Managed) { $env:KONFUSION_USER_PROFILE } else { Join-Path $env:SystemDrive "Users\$User" }
+if (-not $UserHome) {
+    Write-Host 'Konfusion did not say whose PC this is (KONFUSION_USER_PROFILE).'
+    exit 1
+}
 $Local = Join-Path $UserHome 'AppData\Local'
 $AppRoot = Join-Path $Local 'Programs\RGB-Hub'
 $Data = Join-Path $Local 'rgbhub'
@@ -70,6 +94,7 @@ $Key = Join-Path $Data 'ram-key'
 $Log = Join-Path $Data 'setup.log'
 $Startup = Join-Path $UserHome 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\RGB-Hub-setup.cmd'
 $Record = Join-Path $Program 'disabled-services.json'
+$PythonNote = 'rgbhub-python.txt'  # in $Program\python: the checksum of the download it came from
 $Services = @('HPOmenCap', 'HPOmenCustomCapDriver', 'HpTouchpointAnalyticsService', 'hp-one-agent-service')
 $SystemSid = 'S-1-5-18'
 $AdminsSid = 'S-1-5-32-544'
@@ -97,6 +122,7 @@ function Assert-NoReparse([string]$Path, [switch]$Tree) {
 function Say([string]$Text) {
     $line = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $Text
     Write-Host $line
+    if ($Managed) { return }  # Konfusion keeps the log; nothing goes into the owner's folders
     try {
         if ((Test-Path -LiteralPath $Data) -and -not (Test-Reparse $Data) -and -not (Test-Reparse $Log)) {
             Add-Content -LiteralPath $Log -Value $line -Encoding Ascii
@@ -121,7 +147,11 @@ function Test-Admin {
 function Find-Owner {
     # The account whose profile is C:\Users\<User> (with a Microsoft account the
     # folder name and the account name can differ).
-    $found = Get-CimInstance Win32_UserProfile | Where-Object { $_.LocalPath -ieq $UserHome } | Select-Object -First 1
+    if ($Managed) {
+        $found = @{ SID = $env:KONFUSION_USER_SID }
+    } else {
+        $found = Get-CimInstance Win32_UserProfile | Where-Object { $_.LocalPath -ieq $UserHome } | Select-Object -First 1
+    }
     if (-not $found) {
         throw "There is no Windows account with the folder $UserHome."
     }
@@ -169,27 +199,29 @@ function New-RamKey([string]$OwnerSid) {
 function Register-Tasks($Owner) {
     $account = $Owner.Account
     $logon = New-ScheduledTaskTrigger -AtLogOn -User $account
-    $normal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel Limited
     $full = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel Highest
     $forever = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
 
-    $hub = New-ScheduledTaskAction -Execute "$AppRoot\python\pythonw.exe" `
-        -Argument "`"$AppRoot\launcher.py`"" -WorkingDirectory $AppRoot
-    Register-ScheduledTask -TaskName 'RGB-Hub' -Action $hub -Trigger $logon -Principal $normal `
-        -Settings $forever -Description 'RGB-Hub: the lights, the cooler screen and the keyboard.' -Force | Out-Null
-    Say "Task 'RGB-Hub' registered for $account"
+    if (-not $Managed) {
+        $normal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel Limited
+        $hub = New-ScheduledTaskAction -Execute "$AppRoot\python\pythonw.exe" `
+            -Argument "`"$AppRoot\launcher.py`"" -WorkingDirectory $AppRoot
+        Register-ScheduledTask -TaskName 'RGB-Hub' -Action $hub -Trigger $logon -Principal $normal `
+            -Settings $forever -Description 'RGB-Hub: the lights, the cooler screen and the keyboard.' -Force | Out-Null
+        Say "Task 'RGB-Hub' registered for $account"
 
-    $hourly = New-ScheduledTaskTrigger -AtLogOn -User $account
-    $hourly.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Hours 1)).Repetition
-    $updater = New-ScheduledTaskAction -Execute "$AppRoot\python\pythonw.exe" `
-        -Argument "-I `"$AppRoot\updater\run.py`" --platform windows --once --log `"$Data\updater.log`"" `
-        -WorkingDirectory $AppRoot
-    $twoHours = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-        -ExecutionTimeLimit (New-TimeSpan -Hours 2) -MultipleInstances IgnoreNew -StartWhenAvailable
-    Register-ScheduledTask -TaskName 'RGB-Hub update' -Action $updater -Trigger $hourly -Principal $normal `
-        -Settings $twoHours -Description 'RGB-Hub: keeps itself up to date with GitHub.' -Force | Out-Null
-    Say "Task 'RGB-Hub update' registered (at sign-in, then every hour)"
+        $hourly = New-ScheduledTaskTrigger -AtLogOn -User $account
+        $hourly.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Hours 1)).Repetition
+        $updater = New-ScheduledTaskAction -Execute "$AppRoot\python\pythonw.exe" `
+            -Argument "-I `"$AppRoot\updater\run.py`" --platform windows --once --log `"$Data\updater.log`"" `
+            -WorkingDirectory $AppRoot
+        $twoHours = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+            -ExecutionTimeLimit (New-TimeSpan -Hours 2) -MultipleInstances IgnoreNew -StartWhenAvailable
+        Register-ScheduledTask -TaskName 'RGB-Hub update' -Action $updater -Trigger $hourly -Principal $normal `
+            -Settings $twoHours -Description 'RGB-Hub: keeps itself up to date with GitHub.' -Force | Out-Null
+        Say "Task 'RGB-Hub update' registered (at sign-in, then every hour)"
+    }
 
     $ram = New-ScheduledTaskAction -Execute "$Program\python\pythonw.exe" `
         -Argument "-I `"$Program\helper\rgbhub_ram_helper_windows.py`" --key-file `"$Key`"" `
@@ -264,6 +296,32 @@ function Get-VersionFolder([string]$Version) {
     return $full
 }
 
+function Expand-Python([string]$Copy, $Pins) {
+    # $Copy: the download, in Program Files already, so nothing can change it
+    # after the check. Becomes $Program\python; the zip is deleted.
+    foreach ($leftover in @("$Program\python.new", "$Program\python.old")) {
+        if (Test-Path -LiteralPath $leftover) { Remove-Item -LiteralPath $leftover -Recurse -Force }
+    }
+    if (-not (Test-Checksum $Copy $Pins.python.sha256)) {
+        Remove-Item -LiteralPath $Copy -Force
+        throw "The Python download is not the file python.org published (checksum differs); nothing was installed."
+    }
+    Expand-PinnedPython $Copy $Pins "$Program\python.new"
+    Remove-Item -LiteralPath $Copy -Force
+    Set-Content -LiteralPath "$Program\python.new\$PythonNote" -Value $Pins.python.sha256 -Encoding Ascii
+    for ($try = 1; Test-Path -LiteralPath "$Program\python"; $try++) {
+        # The RAM helper that was just stopped may need a moment to let go of it.
+        try {
+            Rename-Item -LiteralPath "$Program\python" -NewName 'python.old'
+        } catch {
+            if ($try -ge 10) { throw }
+            Start-Sleep -Seconds 1
+        }
+    }
+    Rename-Item -LiteralPath "$Program\python.new" -NewName 'python'
+    if (Test-Path -LiteralPath "$Program\python.old") { Remove-Item -LiteralPath "$Program\python.old" -Recurse -Force }
+}
+
 function Install-First([string]$Version, [string]$Zip) {
     # C:\Program Files\RGB-Hub made here, so it has Program Files' permissions
     # (administrators write, users read and run): Python and the update checker.
@@ -281,21 +339,9 @@ function Install-First([string]$Version, [string]$Zip) {
     Stop-ScheduledTask -TaskName 'RGB-Hub RAM' -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force -Path "$Program\install\windows" | Out-Null
     $copy = "$Program\python-download.zip"
-    foreach ($leftover in @("$Program\python.new", "$Program\python.old", $copy)) {
-        if (Test-Path -LiteralPath $leftover) { Remove-Item -LiteralPath $leftover -Recurse -Force }
-    }
+    if (Test-Path -LiteralPath $copy) { Remove-Item -LiteralPath $copy -Recurse -Force }
     Copy-Item -LiteralPath $Zip -Destination $copy
-    if (-not (Test-Checksum $copy $pins.python.sha256)) {
-        Remove-Item -LiteralPath $copy -Force
-        throw "The Python download is not the file python.org published (checksum differs); nothing was installed."
-    }
-    Expand-Archive -LiteralPath $copy -DestinationPath "$Program\python.new"
-    Remove-Item -LiteralPath $copy -Force
-    $pth = "$Program\python.new\$($pins.python.pth)"
-    Set-Content -LiteralPath $pth -Value (Enable-ImportSite (Get-Content -Raw -LiteralPath $pth)) -Encoding Ascii -NoNewline
-    if (Test-Path -LiteralPath "$Program\python") { Rename-Item -LiteralPath "$Program\python" -NewName 'python.old' }
-    Rename-Item -LiteralPath "$Program\python.new" -NewName 'python'
-    if (Test-Path -LiteralPath "$Program\python.old") { Remove-Item -LiteralPath "$Program\python.old" -Recurse -Force }
+    Expand-Python $copy $pins
     # The checker that runs next checks itself with GitHub too, with the rest.
     Copy-Item -Force -LiteralPath "$full\install\windows\verify_update.py" -Destination "$Program\install\windows\verify_update.py"
     Say "Put Python $($pins.python.version) (checksum checked) and the update checker into $Program"
@@ -329,9 +375,72 @@ function Install-Approved([string]$Version) {
     Say "Installed the RAM helper and setup scripts of $($commit.Substring(0, 7)), checked with GitHub"
 }
 
+function Install-Managed {
+    # Program Files from the folder this script is in (see -Managed above), and
+    # nothing else. Python only when it is not the pinned one yet.
+    . "$PSScriptRoot\install.ps1"  # its functions
+    $pins = Read-Pins "$PSScriptRoot\pins.json"
+    Assert-NoReparse $Program -Tree
+    New-Item -ItemType Directory -Force -Path $Program | Out-Null
+    $have = $null
+    if (Test-Path -LiteralPath "$Program\python\pythonw.exe") {
+        $have = (Get-Item -LiteralPath "$Program\python\pythonw.exe").VersionInfo.ProductVersion
+        if (Test-Path -LiteralPath "$Program\python\$PythonNote") {
+            $have = ([string](Get-Content -LiteralPath "$Program\python\$PythonNote" -TotalCount 1)).Trim()
+        }
+    }
+    if ($have -notin @($pins.python.sha256, $pins.python.version)) {
+        Write-Host "PROGRESS: 10|Downloading Python for the RAM lights helper"
+        $copy = "$Program\python-download.zip"
+        if (Test-Path -LiteralPath $copy) { Remove-Item -LiteralPath $copy -Recurse -Force }
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -UseBasicParsing -Uri $pins.python.url -OutFile $copy
+        Stop-ScheduledTask -TaskName 'RGB-Hub RAM' -ErrorAction SilentlyContinue
+        Expand-Python $copy $pins
+        Say "Put Python $($pins.python.version) (checksum checked) into $Program"
+    }
+    Write-Host 'PROGRESS: 50|Installing the RAM lights helper'
+    # The helper last: without it this counts as not set up.
+    foreach ($folder in @('install\windows', 'helper')) {
+        $files = Get-ChildItem -LiteralPath "$PSScriptRoot\..\..\$folder" -File | Where-Object {
+            ($_.Extension -in @('.ps1', '.py')) -and ($_.Name -ne 'install.ps1') -and ($_.Name -notlike 'konfusion-*')
+        }
+        New-Item -ItemType Directory -Force -Path "$Program\$folder" | Out-Null
+        foreach ($file in $files) {
+            Copy-Item -Force -LiteralPath $file.FullName -Destination "$Program\$folder\$($file.Name)"
+        }
+    }
+    Say 'Installed the RAM helper and setup scripts'
+}
+
+function Restart-RamTask {
+    Stop-ScheduledTask -TaskName 'RGB-Hub RAM' -ErrorAction SilentlyContinue
+    for ($i = 0; $i -lt 20; $i++) {  # started while it still runs, the start would be ignored
+        if ([string](Get-ScheduledTask -TaskName 'RGB-Hub RAM').State -ne 'Running') { break }
+        Start-Sleep -Milliseconds 500
+    }
+    Start-ScheduledTask -TaskName 'RGB-Hub RAM'
+    Say 'RAM helper restarted'
+}
+
 try {
     if (-not (Test-Admin)) {
         throw 'finish-setup.ps1 needs admin rights.'
+    }
+    if ($Managed) {
+        $Owner = Find-Owner
+        Say "RGB-Hub setup for $($Owner.Account), from Konfusion (FirstInstall: $FirstInstall)"
+        Install-Managed
+        Reset-ProgramFolder
+        Write-Host 'PROGRESS: 70|Letting the RAM lights helper start at sign-in'
+        Register-Tasks $Owner
+        if ($FirstInstall) {
+            Write-Host 'PROGRESS: 80|Removing OMEN Gaming Hub'
+            Remove-OmenHub
+            Disable-HpServices
+        }
+        Restart-RamTask
+        exit 0
     }
     # Nothing on the way to the owner's folders may redirect elsewhere.
     foreach ($folder in @($UserHome, (Join-Path $UserHome 'AppData'), $Local, (Join-Path $Local 'Programs'),
@@ -354,13 +463,11 @@ try {
             Install-Approved $From
             Reset-ProgramFolder
             # The setup script itself may have changed: let the new one register the tasks.
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$Program\install\windows\finish-setup.ps1" -User $User -HelperOnly
+            & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$Program\install\windows\finish-setup.ps1" -User $User -HelperOnly
             exit $LASTEXITCODE
         }
         Register-Tasks $Owner
-        Stop-ScheduledTask -TaskName 'RGB-Hub RAM' -ErrorAction SilentlyContinue
-        Start-ScheduledTask -TaskName 'RGB-Hub RAM'
-        Say 'RAM helper restarted'
+        Restart-RamTask
         exit 0
     }
 
@@ -382,12 +489,12 @@ try {
     exit 0
 } catch {
     Say "Setup stopped: $_"
+    if ($Managed) { exit 1 }
     if ($FirstInstall) {
         Write-Host 'RGB-Hub setup did not finish; run install.ps1 again to finish it.'
     } else {
         Write-Host 'RGB-Hub setup did not finish; it will try again at the next sign-in.'
     }
     Write-Host "Details are in $Log"
-    Read-Host 'Press Enter to close' | Out-Null
     exit 1
 }

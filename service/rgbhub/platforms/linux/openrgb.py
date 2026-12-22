@@ -19,10 +19,15 @@ the OpenRGB program it was made with:
     ... --record-program <config folder>   remember the installed OpenRGB (the installer does this)
     ... --check-program <config folder>    fail if OpenRGB has changed since, or the
                                            config has lost its detector list (run before each start)
+
+Konfusion starts the server with `--run`: writes the config (learning from
+~/.config/OpenRGB too), makes the same check, and then becomes OpenRGB.
 """
 
 import copy
 import json
+import os
+import shlex
 import shutil
 import sys
 from collections.abc import Iterable
@@ -36,6 +41,7 @@ TIMEOUT_S = 2.0  # how long to wait for OpenRGB to answer a request
 # "HP Omen 30L" is OpenRGB's name for the 45L's case-light board.
 DETECTORS = ("HP Omen 30L",)
 
+PROGRAM = "/usr/bin/openrgb"  # what `--run` starts
 CONFIG_FILE = "OpenRGB.json"
 PROGRAM_STAMP = "openrgb-program"
 
@@ -124,8 +130,14 @@ def _detectors(folder: Path) -> dict:
     return detectors if isinstance(detectors, dict) else {}
 
 
-def why_unsafe_to_start(folder: Path, program: str | None = None) -> str | None:
-    """None if OpenRGB may be started with the config in `folder`; else why not.
+INSTALL_AGAIN = "Run install/install-user.sh again"
+
+
+def why_unsafe_to_start(
+    folder: Path, program: str | None = None, how: str = INSTALL_AGAIN
+) -> str | None:
+    """None if OpenRGB may be started with the config in `folder`; else why not, and
+    `how` to repair it.
 
     Starting it in any other state would let it run detectors that are not
     switched off, which probes the RAM and jams its bus.
@@ -134,14 +146,14 @@ def why_unsafe_to_start(folder: Path, program: str | None = None) -> str | None:
         return (
             "OpenRGB has been updated since RGB Hub was set up (or set-up never finished). "
             "Not starting it: a new version may probe the RAM. "
-            "Run install/install-user.sh again to re-check it."
+            f"{how} to re-check it."
         )
     detectors = _detectors(folder)
     if len(detectors) < MIN_KNOWN_DETECTORS:
         return (
             f"OpenRGB's config in {folder} names only {len(detectors)} detectors; its list "
             "is lost. Not starting it: it would probe all other hardware, RAM included. "
-            "Run install/install-user.sh again to rebuild the list."
+            f"{how} to rebuild the list."
         )
     extra = sorted(name for name, on in detectors.items() if on and name not in DETECTORS)
     if extra:
@@ -149,8 +161,40 @@ def why_unsafe_to_start(folder: Path, program: str | None = None) -> str | None:
     return None
 
 
+def how_to_scan(folder: Path) -> str:
+    """The one full hardware scan OpenRGB needs, which asks the owner first. Only a
+    terminal can: nothing here ever starts it."""
+    scan = Path(__file__).resolve().parents[4] / "install" / "openrgb-detector-scan.sh"
+    module = f"{shlex.quote(sys.executable)} -m rgbhub.platforms.linux.openrgb"
+    where = shlex.quote(str(folder))
+    return (
+        f"In a terminal, run: bash {shlex.quote(str(scan))} {where} && {module} {where} && "
+        f"{module} --record-program {where} (it asks first, and says what the scan does)"
+    )
+
+
+def run() -> int:
+    """Become the OpenRGB server if that is safe; else say why not and return 1."""
+    config = Path.home() / ".config"
+    folder = config / "rgbhub" / "openrgb"
+    if not os.access(PROGRAM, os.X_OK):
+        print(f"{PROGRAM} is not installed, so the case lights stay off", file=sys.stderr)
+        return 1
+    write_config(folder, DETECTORS, [config / "OpenRGB" / CONFIG_FILE])
+    reason = why_unsafe_to_start(folder, PROGRAM, how_to_scan(folder))
+    if reason:
+        print(reason, file=sys.stderr)
+        return 1
+    options = ["--server", "--server-host", HOST, "--noautoconnect", "--config", str(folder)]
+    sys.stdout.flush()
+    os.execv(PROGRAM, [PROGRAM, *options])
+    return 0  # only in tests
+
+
 if __name__ == "__main__":
-    if sys.argv[1] == "--record-program":
+    if sys.argv[1] == "--run":
+        sys.exit(run())
+    elif sys.argv[1] == "--record-program":
         record_program(Path(sys.argv[2]))
     elif sys.argv[1] == "--check-program":
         reason = why_unsafe_to_start(Path(sys.argv[2]))

@@ -17,9 +17,10 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
-from rgbhub.updater import UpdateError
+from rgbhub.updater import CAN_GO_BACK, MANAGED, UpdateError
 
 RUN_PY = '''\
 # SPDX-License-Identifier: GPL-3.0-or-later
@@ -49,8 +50,9 @@ def _remove(path: Path) -> None:
 CHECK_TIMEOUT_S = 60
 
 
-def check_copy(folder: Path, platform: str) -> str | None:
-    """Run the copy in `folder` once with `--check`; None if it works, else why not."""
+def _ask_copy(folder: Path, platform: str) -> tuple[str | None, str]:
+    """Run the copy in `folder` once with `--check`: (None if it works, else why not;
+    what it said)."""
     try:
         done = subprocess.run(
             [sys.executable, "-I", str(Path(folder) / "run.py"), "--platform", platform, "--check"],
@@ -61,15 +63,30 @@ def check_copy(folder: Path, platform: str) -> str | None:
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as e:
-        return str(e)
+        return str(e), ""
     if done.returncode != 0:
         lines = (done.stderr or done.stdout or "").strip().splitlines()
-        return f"exit {done.returncode}: {lines[-1] if lines else 'no output'}"
-    return None
+        return f"exit {done.returncode}: {lines[-1] if lines else 'no output'}", ""
+    return None, done.stdout or ""
 
 
-def refresh_updater_copy(version: Path, root: Path, platform: str) -> Path:
+def check_copy(folder: Path, platform: str) -> str | None:
+    """Run the copy in `folder` once with `--check`; None if it works, else why not."""
+    return _ask_copy(folder, platform)[0]
+
+
+def can_go_back(root: Path, platform: str) -> bool:
+    """Is there a stable copy that works and has `--confirm` and `--rollback`?"""
+    folder = Path(root) / "updater"
+    return (folder / "run.py").is_file() and CAN_GO_BACK in _ask_copy(folder, platform)[1]
+
+
+def refresh_updater_copy(
+    version: Path, root: Path, platform: str, keep: Callable[[], bool] | None = None
+) -> Path:
     """Replace `<root>/updater/` with the updater of `version`; returns that folder.
+    `keep`: asked once the new copy has shown that it works; True keeps the old one
+    after all. So does a new copy that cannot go back while the old one can.
 
     The new copy is built beside the old one, run once with `--check`, and only
     then swapped in by renames; if the check fails the old copy stays and
@@ -88,10 +105,15 @@ def refresh_updater_copy(version: Path, root: Path, platform: str) -> Path:
     shutil.copytree(source, new / "rgbhub" / "updater", ignore=skip)
     (new / "rgbhub" / "__init__.py").write_text(PACKAGE_INIT, encoding="utf-8")
     (new / "run.py").write_text(RUN_PY, encoding="utf-8")
-    problem = check_copy(new, platform)
+    problem, said = _ask_copy(new, platform)
     if problem is not None:
         _remove(new)
         raise UpdateError(f"the updater of {Path(version).name[:7]} does not run ({problem})")
+    if (keep is not None and keep()) or (
+        CAN_GO_BACK not in said and (root / MANAGED).exists() and can_go_back(root, platform)
+    ):
+        _remove(new)
+        return dest
     if dest.exists() or dest.is_symlink():
         os.rename(dest, old)
     os.rename(new, dest)

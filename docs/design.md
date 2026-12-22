@@ -414,6 +414,31 @@ needs no special case for it: `install-user.sh` on Ubuntu,
 `install-batocera.sh` (and EmuBox's `rgb-hub` component) on Batocera,
 `install-windows.sh` on Windows.
 
+### Under Konfusion
+
+Konfusion downloads and checks (signatures), and decides; RGB Hub's store and
+layouts still do the switching. `install.py --managed` unpacks the checked files
+into `versions/<commit>`, prepares and self-checks them, notes the way back as
+`pending` and moves `current`. It starts nothing. Konfusion restarts the hub and
+then runs the stable updater copy: `--confirm` after a good minute (records the
+version, takes over its updater), or `--rollback` (marks it bad, moves
+`current` back). Both may be repeated.
+
+- A file `managed` in the install folder says that this is so. The updater's own
+  timer or task then does nothing, and a layout leaves out what only the
+  standalone hub needs (user units; the way to approve admin parts).
+- The version to go back to is the one that was active, also if it was not
+  confirmed yet, unless it is known bad: the same rule as Konfusion's own.
+- The manifests (`install/konfusion/<system>/*.toml`, `@ROOT@` filled in) follow
+  the active version, but only the ones that are there: the first are written by
+  Konfusion's setup step, once the old way of starting has ended.
+- On Windows the page and `launcher.py` are copied from the active version into
+  the install folder, which is the folder Konfusion looks in.
+- Admin work is only named (`ADMIN-ITEM:` lines): `rgbhub/setup` when the helper
+  is missing, `rgbhub/refresh` when its files differ. Konfusion's elevated runner
+  runs those scripts from its own checked copy, so nothing with full rights
+  comes from a folder the owner can write to.
+
 ## Windows install
 
 `install/install-windows.sh` runs on Ubuntu with `pkexec` and installs onto

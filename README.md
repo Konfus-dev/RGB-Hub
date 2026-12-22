@@ -71,6 +71,34 @@ own risk.
 OpenRGB lists seven light zones for the case. On the 45L only the front logo
 and the three front fans have lights, so the rest are hidden.
 
+## With Konfusion (Ubuntu and Windows)
+
+Where [Konfusion](https://github.com/Konfus-dev/OS-Configs-And-Tools) is
+installed, it installs, starts, shows and updates RGB Hub; the sections below
+are for a PC without it. What it uses is in
+[install/konfusion/](install/konfusion) and `install/windows/konfusion-*.ps1`:
+
+- **Signed versions only.** Konfusion takes a commit of `main` when it and
+  every commit since `signing-start` are signed with a key in
+  `allowed_signers`. So changes reach `main` by a fast-forward or a signed
+  merge made on your own PC. GitHub's merge, squash and rebase buttons make commits
+  that are not signed with your key, and Konfusion would refuse them.
+- **On trial first.** The new version is put beside the old one, checked, and
+  switched to. Konfusion restarts the hub; if that runs for a minute the
+  version is kept, if it keeps failing the one before comes back. The hub's own
+  updater does nothing on such a PC.
+- **One prompt.** The parts with administrator rights (the RAM helper, access
+  to the devices) are listed in `admin-items.linux.json` and
+  `admin-items.windows.json`. Konfusion asks once for all of them, and runs
+  them from files it checked itself.
+- **Settings are never touched** by installing, updating or going back.
+- The case lights need OpenRGB's one full hardware scan the first time and after
+  OpenRGB was updated (see below). Konfusion never starts it: the log of "OpenRGB
+  server (case lights)" has the command to run in a terminal, which asks first.
+
+To install RGB Hub on its own all the same: `install-user.sh --standalone`,
+or `install.ps1 -Repair` on Windows.
+
 ## Install on a GNOME desktop (Ubuntu)
 
 ```sh
@@ -248,7 +276,7 @@ administrator rights (UAC)**. After you accept, setup finishes by itself:
 
 Settings start as the defaults (an existing `%APPDATA%\rgbhub\settings.json`
 is kept). Run it again when RGB-Hub is installed and it only says so; add
-`-Repair` to install everything again
+`-Repair` to install everything again, or on its own where Konfusion manages it
 ([stop RGB-Hub](frontends/windows/README.md#stopping-it) first). If you said No to the administrator prompt, run it again to finish.
 Inside a virtual machine it does nothing.
 
@@ -405,7 +433,7 @@ systemctl --user disable --now rgbhub openrgb-server rgbhub-update.timer
 rm ~/.config/systemd/user/rgbhub.service ~/.config/systemd/user/openrgb-server.service \
    ~/.config/systemd/user/rgbhub-update.service ~/.config/systemd/user/rgbhub-update.timer
 rm ~/.local/share/gnome-shell/extensions/rgbhub@konfus-dev.github.io
-rm ~/.local/share/applications/io.github.konfus_dev.RGBHub.desktop \
+rm -f ~/.local/share/applications/io.github.konfus_dev.RGBHub.desktop \
    ~/.local/share/icons/hicolor/scalable/apps/io.github.konfus_dev.RGBHub.svg
 rm -r ~/.local/share/rgbhub
 rm -r ~/.config/rgbhub ~/.local/state/rgbhub

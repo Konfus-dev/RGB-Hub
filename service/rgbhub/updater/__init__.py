@@ -10,6 +10,12 @@ import re
 
 _SHA = re.compile(r"[0-9a-f]{40}")
 
+# In the install folder while Konfusion installs and updates RGB Hub: this updater's
+# own runs then do nothing, should its timer or task still be there.
+MANAGED = "managed"
+# What an updater that has `--confirm` and `--rollback` says for `--check`.
+CAN_GO_BACK = "can confirm and go back"
+
 
 class UpdateError(Exception):
     """Anything that stops an update: network, GitHub, a bad download or zip.

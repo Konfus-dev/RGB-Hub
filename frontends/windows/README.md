@@ -9,6 +9,12 @@ yourself (Windows asks once for administrator rights), or let
 OS-Configs-And-Tools' `rgbhub` step do it. Details are in the
 [main README](../../README.md#windows).
 
+Where [Konfusion](https://github.com/Konfus-dev/OS-Configs-And-Tools) is
+installed it starts, stops and updates RGB Hub, asks for administrator rights
+itself, and has no use for the tasks "RGB-Hub" and "RGB-Hub update": the parts
+about those below are for a PC without it. Its log of RGB Hub's admin work is in
+Konfusion, not in `setup.log`.
+
 ## Using it
 
 It starts by itself at every sign-in and has no icon or window of its own.

@@ -29,17 +29,15 @@ if ((Get-CimInstance Win32_ComputerSystem).Manufacturer -match 'QEMU') {
 $full = [IO.Path]::GetFullPath($From)
 if ($full -notmatch '^([A-Za-z]:\\Users\\[^\\]+)\\AppData\\Local\\Programs\\RGB-Hub\\versions\\[0-9a-f]{40}$') {
     Write-Host "Not an RGB-Hub version folder: $From"
-    Read-Host 'Press Enter to close' | Out-Null
     exit 1
 }
 $userHome = $Matches[1]
 $user = Split-Path -Leaf $userHome
 
 Write-Host "Installing the approved part of RGB-Hub update $(Split-Path -Leaf $full) ..."
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\finish-setup.ps1" -User $user -HelperOnly -From $full
+& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PSScriptRoot\finish-setup.ps1" -User $user -HelperOnly -From $full
 if ($LASTEXITCODE -ne 0) {
     Write-Host "That did not work; see $userHome\AppData\Local\rgbhub\setup.log"
-    Read-Host 'Press Enter to close' | Out-Null
     exit 1
 }
 Remove-Item -Force -ErrorAction SilentlyContinue "$userHome\AppData\Local\rgbhub\pending-privileged.json"

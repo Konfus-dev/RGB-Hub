@@ -12,6 +12,9 @@
     C:\\Program Files\\RGB-Hub\\  (admin-writable only: the RAM helper runs with full rights)
         python\\  helper\\  install\\windows\\*.ps1
 
+    Under Konfusion also, of the active version (Konfusion's `dir` for RGB Hub is the root):
+        frontends\\web\\       the page Konfusion shows
+
     %LOCALAPPDATA%\\rgbhub\\runtime.json   the running hub (its pid, and since when)
     %LOCALAPPDATA%\\rgbhub\\hub-to-start   there while the updater has yet to start the hub again
 
@@ -20,6 +23,8 @@ helper or the setup scripts is applied except for those. They are noted in
 %LOCALAPPDATA%\\rgbhub\\pending-privileged.json and wait until the owner runs
 approve-privileged.ps1 with admin rights, which copies them into Program Files;
 the log says how.
+
+Under Konfusion they wait in its own list instead, and it installs them.
 
 Only standard-library modules here; programs are run with `subprocess`.
 """
@@ -34,7 +39,8 @@ import tomllib
 import zipfile
 from pathlib import Path, PureWindowsPath
 
-from rgbhub.updater import RestartPutOff, UpdateError, is_sha, konfusion
+from rgbhub.updater import MANAGED, RestartPutOff, UpdateError, is_sha, konfusion
+from rgbhub.updater.files import replace_if_different
 from rgbhub.updater.stable import refresh_updater_copy
 from rgbhub.updater.store import _safe_parts
 
@@ -53,6 +59,10 @@ SECONDS_1601_TO_1970 = 11_644_473_600
 PRIVILEGED = (("helper", "*.py"), ("install/windows", "*.ps1"), ("install/windows", "*.py"))
 # ...except the installer, which runs with the owner's rights (as verify_update.py's list).
 NOT_PRIVILEGED = frozenset({"install.ps1"})
+# ...and Konfusion's, which it runs from the files it checked itself.
+KONFUSIONS = "konfusion-"
+LAUNCHER = "service/rgbhub/platforms/windows/launcher.py"
+PAGE = "frontends/web"
 # Run by the embeddable python.exe: pip from pip.whl (first argument), with the rest.
 PIP_CODE = (
     "import sys; sys.path.insert(0, sys.argv.pop(1)); "
@@ -226,6 +236,7 @@ class WindowsLayout:
         self.program_files = Path(program_files) if program_files else default_program_files()
         self.data = Path(data) if data else _local_appdata() / "rgbhub"
         self.wheels = Path(wheels) if wheels else None
+        self.managed = (self.root / MANAGED).exists()
         self._run = run
         self._sleep = sleep
         self._pid_alive = pid_alive
@@ -327,6 +338,9 @@ class WindowsLayout:
     def paused(self) -> bool:
         return False
 
+    def pid_alive(self, pid: int) -> bool:
+        return self._pid_alive(pid)
+
     def look_for_hub(self) -> None:
         """A hub that came back by itself needs no start any more: should the owner
         quit it later, it stays quit."""
@@ -389,7 +403,10 @@ class WindowsLayout:
             return False
 
     def self_check(self, version: Path) -> bool:
-        cmd = [str(self.python), "-I", str(self.root / "launcher.py"), "--root", str(self.root)]
+        launcher = self.root / "launcher.py"
+        if self.managed:  # the one in the root may be too old to be asked
+            launcher = Path(version) / LAUNCHER
+        cmd = [str(self.python), "-I", str(launcher), "--root", str(self.root)]
         done = self._run([*cmd, "--self-check", Path(version).name])
         if done.returncode != 0:
             log.warning("self-check: %s", (done.stderr or done.stdout or "").strip()[-300:])
@@ -401,7 +418,7 @@ class WindowsLayout:
         changed = []
         for folder, pattern in PRIVILEGED:
             for source in sorted((Path(new) / folder).glob(pattern)):
-                if source.name in NOT_PRIVILEGED:
+                if source.name in NOT_PRIVILEGED or source.name.startswith(KONFUSIONS):
                     continue
                 try:
                     have = (self.program_files / folder / source.name).read_bytes()
@@ -428,19 +445,41 @@ class WindowsLayout:
 
     def pending_notice(self) -> str | None:
         """What the owner still has to do for the active version, if anything. (After
-        a roll-back, the parts of the version that failed are not wanted.)"""
+        a roll-back, the parts of the version that failed are not wanted.) The note goes
+        once they are installed, by whomever."""
+        note = self.data / "pending-privileged.json"
         try:
-            text = (self.data / "pending-privileged.json").read_text(encoding="utf-8")
+            text = note.read_text(encoding="utf-8")
             version = json.loads(text)["version"]
         except (OSError, ValueError, TypeError, KeyError):
             return None
-        if not is_sha(version) or version != self.current_commit():
+        active = self.current_commit()
+        folder = self.root / "versions" / (active or "none")
+        if folder.is_dir() and not self.privileged_changes(None, folder):
+            try:
+                note.unlink()
+            except OSError as e:
+                log.warning("could not remove %s: %s", note, e)
             return None
+        if not is_sha(version) or version != active:
+            return None
+        if self.managed:
+            return "Parts of RGB Hub that need admin rights wait for your OK in Konfusion"
         return self._how_to_approve(version)
+
+    def setup_missing(self) -> bool:
+        needed = ("helper/rgbhub_ram_helper_windows.py", "python/pythonw.exe")
+        return not all((self.program_files / name).is_file() for name in needed)
+
+    def deactivate(self) -> None:
+        self.current_txt.unlink(missing_ok=True)
 
     def activate(self, version: Path) -> None:
         version = Path(version)
         self.root.mkdir(parents=True, exist_ok=True)
+        if self.managed:
+            self._bring_to_root(version)
+            self._forget_hub_to_start()  # Konfusion starts it
         tmp = self.root / ".current.txt.tmp"
         with open(tmp, "w", encoding="ascii") as f:
             f.write(version.name + "\n")
@@ -448,6 +487,22 @@ class WindowsLayout:
             os.fsync(f.fileno())
         os.replace(tmp, self.current_txt)
         self._activated = version
+
+    def _bring_to_root(self, version: Path) -> None:
+        """What Konfusion looks for in the root: the launcher and the page. A version
+        from before Konfusion has neither: then what is there stays."""
+        launcher = version / LAUNCHER
+        if launcher.is_file() and b'"--once"' in launcher.read_bytes():
+            replace_if_different(launcher.read_bytes(), self.root / "launcher.py")
+        source, page = version / PAGE, self.root / PAGE
+        if not source.is_dir():
+            return
+        files = {p.relative_to(source) for p in source.rglob("*") if p.is_file()}
+        for name in sorted(files):
+            replace_if_different((source / name).read_bytes(), page / name)
+        for old in [p for p in page.rglob("*") if p.is_file()]:
+            if old.relative_to(page) not in files:
+                old.unlink()
 
     def restart_hub(self) -> None:
         """End the running hub and run its task again: the launcher then starts the

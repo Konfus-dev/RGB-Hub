@@ -11,5 +11,5 @@ rem it does nothing, so setup is never used up there.
 powershell.exe -NoProfile -NonInteractive -Command "if ((Get-CimInstance Win32_ComputerSystem).Manufacturer -match 'QEMU') { exit 1 } else { exit 0 }"
 if errorlevel 1 exit /b 0
 
-powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command "Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"C:\Program Files\RGB-Hub\install\windows\finish-setup.ps1\" -User @USER@'"
+powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command "Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"C:\Program Files\RGB-Hub\install\windows\finish-setup.ps1\" -User @USER@'"
 exit /b 0

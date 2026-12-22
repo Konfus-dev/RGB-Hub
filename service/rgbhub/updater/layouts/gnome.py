@@ -18,7 +18,8 @@ import subprocess
 import time
 from pathlib import Path
 
-from rgbhub.updater import UpdateError, is_sha
+from rgbhub.updater import MANAGED, UpdateError, is_sha
+from rgbhub.updater.files import replace_if_different
 from rgbhub.updater.stable import refresh_updater_copy
 
 log = logging.getLogger("rgbhub.updater")
@@ -61,13 +62,14 @@ USER_UNITS = (
     "rgbhub-update.timer",
 )
 APP_ID = "io.github.konfus_dev.RGBHub"
-# The app-grid launcher a version brings: (file in a version, under applications/
-# or icons/ in ~/.local/share).
-LAUNCHER_DESKTOP = ("frontends/gnome-shell/rgbhub.desktop", f"{APP_ID}.desktop")
+# The app-grid launcher, which opens RGB Hub's page in Konfusion, so only where Konfusion
+# is: (file in a version, under applications/ or icons/ in ~/.local/share).
+LAUNCHER_DESKTOP = ("install/konfusion/rgbhub-konfusion.desktop", f"{APP_ID}.desktop")
 LAUNCHER_ICON = (
     f"frontends/gnome-shell/icons/hicolor/scalable/apps/{APP_ID}.svg",
     f"hicolor/scalable/apps/{APP_ID}.svg",
 )
+OLD_LAUNCHER = b"gnome-extensions prefs"  # what older versions' entry ran: nothing is there now
 
 
 def _run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
@@ -109,6 +111,7 @@ class GnomeLayout:
         self.applications = applications or data / "applications"
         self.icons = icons or data / "icons"
         self.user = user or pwd.getpwuid(os.getuid()).pw_name
+        self.managed = (self.root / MANAGED).exists()
         self._run = run
         self._sleep = sleep
         self._restarts_before: str | None = None
@@ -197,9 +200,21 @@ class GnomeLayout:
         os.symlink(target, tmp)
         os.replace(tmp, self.current)
         self._activated = version
-        self._link_extension()
-        self._install_user_units(version)
-        self._install_launcher(version)
+        new_link = self._link_extension()
+        if self.managed:
+            self._install_launcher(version)
+            if new_link:
+                self._switch_extension_on(version)
+        else:
+            self._install_user_units(version)
+            self._remove_old_launcher()
+
+    def deactivate(self) -> None:
+        self.current.unlink(missing_ok=True)
+
+    def setup_missing(self) -> bool:
+        needed = [to for name, to in PRIVILEGED if name.endswith((".py", ".socket"))]
+        return not all((self.system / to).is_file() for to in needed)
 
     def _install_user_units(self, version: Path) -> None:
         """Copy the version's user units over differing ones, then `daemon-reload`."""
@@ -226,46 +241,53 @@ class GnomeLayout:
             if done.returncode != 0:
                 log.warning("systemctl --user daemon-reload failed (%s)", done.returncode)
 
-    @staticmethod
-    def _replace_if_different(source: Path, dest: Path) -> bool:
-        """Copy `source` over `dest` (temp file, then replace) unless identical."""
-        data = source.read_bytes()
-        try:
-            if dest.read_bytes() == data:
-                return False
-        except OSError:
-            pass
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_name(f".{dest.name}.new")
-        tmp.write_bytes(data)
-        os.replace(tmp, dest)
-        return True
-
     def _install_launcher(self, version: Path) -> None:
         """Refresh the app-grid entry and its icon when the version's copies differ."""
         changed = []
         pairs = ((LAUNCHER_DESKTOP, self.applications), (LAUNCHER_ICON, self.icons))
         for (name, rel), base in pairs:
             source = version / name
-            if source.is_file() and self._replace_if_different(source, base / rel):
+            if not source.is_file():
+                continue
+            data = source.read_bytes().replace(b"@HOME@", str(Path.home()).encode())
+            if replace_if_different(data, base / rel):
                 changed.append(rel)
         if changed:
             log.info("installed launcher files: %s", ", ".join(changed))
 
-    def _link_extension(self) -> None:
-        """The extension is reached through `current`, so it follows every switch."""
+    def _remove_old_launcher(self) -> None:
+        """The entry of versions that had a window of their own opens nothing any more."""
+        entry = self.applications / LAUNCHER_DESKTOP[1]
+        try:
+            if OLD_LAUNCHER in entry.read_bytes():
+                entry.unlink()
+                (self.icons / LAUNCHER_ICON[1]).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _switch_extension_on(self, version: Path) -> None:
+        """Once, when it is new here: the owner may switch it off later."""
+        script = version / "install" / "enable-gnome-extension.py"
+        if script.is_file() and self._run([PYTHON, str(script), UUID]).returncode != 0:
+            log.warning("could not switch the GNOME extension on; use the Extensions app")
+
+    def _link_extension(self) -> bool:
+        """The extension is reached through `current`, so it follows every switch.
+        True if the link was not there before."""
         link = self.extensions / UUID
         target = self.current / "frontends" / "gnome-shell" / UUID
         if link.exists() and not link.is_symlink():
             log.warning("%s is not a link made by RGB-Hub; leaving it alone", link)
-            return
-        if link.is_symlink() and Path(os.readlink(link)) == target:
-            return
+            return False
+        new = not link.is_symlink()
+        if not new and Path(os.readlink(link)) == target:
+            return False
         self.extensions.mkdir(parents=True, exist_ok=True)
         tmp = link.with_name(f".{UUID}.new")
         tmp.unlink(missing_ok=True)
         os.symlink(target, tmp)
         os.replace(tmp, link)
+        return new
 
     def restart_hub(self) -> None:
         self._check([SYSTEMCTL, "--user", "restart", SERVICE], "restarting the hub")

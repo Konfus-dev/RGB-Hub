@@ -10,12 +10,17 @@ RGB-Hub: remove it from Windows. Run with admin rights:
   %LOCALAPPDATA%\rgbhub (logs, the RAM helper's key);
 - keeps the settings (%APPDATA%\rgbhub) unless -RemoveSettings is given.
 
+With -Managed (konfusion-remove.ps1: Konfusion's admin helper) nothing in the
+owner's folders is touched: only the tasks, HP's services and
+C:\Program Files\RGB-Hub. Konfusion removes the rest without admin rights.
+
 OMEN Gaming Hub itself can be installed again from the Microsoft Store.
 
 Written for Windows PowerShell 5.1 (part of Windows 11); ASCII only.
 #>
 param(
     [switch]$RemoveSettings,
+    [switch]$Managed,
     [string]$User = (Split-Path -Leaf $env:USERPROFILE)
 )
 
@@ -117,7 +122,8 @@ try {
 try {
     foreach ($process in @(Get-CimInstance Win32_Process)) {
         $exe = $process.ExecutablePath
-        if ($exe -and ($exe.StartsWith("$Program\", 'OrdinalIgnoreCase') -or $exe.StartsWith("$AppRoot\", 'OrdinalIgnoreCase'))) {
+        if ($exe -and ($exe.StartsWith("$Program\", 'OrdinalIgnoreCase') -or
+                (-not $Managed -and $exe.StartsWith("$AppRoot\", 'OrdinalIgnoreCase')))) {
             Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
             Write-Host "Stopped $($process.Name) ($($process.ProcessId))"
         }
@@ -128,6 +134,18 @@ try {
 Start-Sleep -Seconds 1
 
 $left = @()
+if ($Managed) {
+    foreach ($task in @('RGB-Hub update', 'RGB-Hub', 'RGB-Hub RAM')) {
+        if (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) { $left += "the task '$task'" }
+    }
+    if (-not (Remove-Folder $Program)) { $left += $Program }
+    if ($left.Count) {
+        Write-Host ('Still there: ' + ($left -join ', '))
+        exit 1
+    }
+    Write-Host 'The parts of RGB-Hub with admin rights are removed.'
+    exit 0
+}
 foreach ($folder in @($AppRoot, $Data, $Program)) {
     if (-not (Remove-Folder $folder)) { $left += $folder }
 }

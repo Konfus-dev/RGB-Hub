@@ -125,6 +125,8 @@ else
     ln -sfn "$repo" "$root/current.new"
     mv -T "$root/current.new" "$current"
 fi
+# Installed on its own (again): its own updater works, also where Konfusion did that before.
+rm -f "$root/managed"
 # Everything below comes from the active version (in --dev, the working copy).
 src="$(readlink -f "$current")"
 

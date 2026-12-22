@@ -10,8 +10,8 @@ def own_folders(monkeypatch, tmp_path):
     nothing reports to the Konfusion of this PC."""
     monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
-    for name in ("KONFUSION_TOOL", "KONFUSION_HUB", "KONFUSION_INBOX"):
-        monkeypatch.delenv(name, raising=False)
+    for name in ("TOOL", "HUB", "INBOX", "PLUGINS", "COMMIT", "SOURCE", "USER"):
+        monkeypatch.delenv(f"KONFUSION_{name}", raising=False)
 
 
 @pytest.fixture
