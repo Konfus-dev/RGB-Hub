@@ -10,9 +10,9 @@ using it, see the [README](../README.md).
 - Put the owner's own images on the cooler LCD and keep them there.
 - Set colour, effect and brightness for the case lights, the RAM sticks and
   the keyboard.
-- One place for all of it: a button in the GNOME system menu (an icon in
-  the tray on Windows) that opens a settings window with an Auto tab and a
-  tab per device.
+- One place for all of it: a page in Konfusion on Ubuntu, an icon in the tray
+  on Windows that opens a settings window; each with an Auto tab and a tab per
+  device. The hub itself has no window on Ubuntu and works without Konfusion.
 - Run on Ubuntu (GNOME), Batocera and Windows from the same core, and make
   a new system one more folder that fills in a few named interfaces.
 - Keep each installed copy up to date by itself, safely (see "Updates").
@@ -37,6 +37,7 @@ using it, see the [README](../README.md).
  front ends                 platforms             core                      devices
  (what you touch)           (one per system)      (the behaviour)           (hardware)
 
+ settings page or file --+
  GNOME Shell extension --+
                          +-> gnome/ -------+
  Batocera service switch |                 |
@@ -80,12 +81,12 @@ interfaces").
 
 | | GNOME desktop | Batocera | Windows |
 |---|---|---|---|
-| Front end | Shell extension: menu button and settings window | Service switch, game hook, a JSON file | Tray icon (`windows/tray.py`) and a settings web page (`frontends/web/`, served by `core/web.py`) in an Edge app window |
-| Settings store | GSettings (`gnome/gsettings_store.py`) | JSON file (`core/json_store.py`) | JSON file, `%APPDATA%\rgbhub\settings.json` |
+| Front end | A JSON file, written by Konfusion's settings page or by hand; the Shell extension reports the focused app | Service switch, game hook, a JSON file | Tray icon (`windows/tray.py`) and a settings web page (`frontends/web/`, served by `core/web.py`) in an Edge app window |
+| Settings store (`core/json_store.py`) | JSON file, `~/.config/rgbhub/settings.json` | JSON file | JSON file, `%APPDATA%\rgbhub\settings.json` |
 | USB devices (`HidBus`) | hidraw (`linux/hidraw.py`) | hidraw | hidapi (`windows/hid.py`) |
 | Case lights | OpenRGB server (`linux/openrgb.py`) | own driver (`case_board.py`) | own driver (`case_board.py`) |
 | RAM lights (`RamBus`) | root helper over a socket | in-process (the service is root), if `acpi_call` exists | helper with full rights, reached over a local connection with a key (`windows/ram.py`) |
-| In focus | the focused app; its icon from the icon theme | the running game; its scraped artwork | the app in front (`windows/focus.py`); its icon from the program file, or from the Store app's package (`windows/icons.py`) |
+| In focus | the focused app (`gnome/focus.py`); its icon from the icon theme | the running game; its scraped artwork | the app in front (`windows/focus.py`); its icon from the program file, or from the Store app's package (`windows/icons.py`) |
 | Idle look (nothing in focus) | the wallpaper and its main colour (`gnome/gnome_theme.py`) | the menu theme's background (`batocera/theme.py`) | the wallpaper Windows shows now, else the Windows logo (`windows/wallpaper.py`) |
 | LCD override folder (`core/lcd_folder.py`) | `~/.config/rgbhub/lcd/` | `rgb-hub/` in the active theme | `%APPDATA%\rgbhub\lcd\` |
 | Sleep/wake | systemd-logind | Batocera's suspend/resume hooks | Windows' power messages, heard by a hidden window (`windows/session.py`) |
@@ -136,8 +137,8 @@ one is tested by adding it to that list.
   and starts the `Hub`; then list the system in `service/rgbhub/__main__.py`.
 
 Nothing in `core/` or `devices/` changes. Reuse what another platform
-already has: Windows and Batocera share the JSON store and the case lights'
-own driver; the two Linux platforms share `linux/`.
+already has: all three share the JSON store, Windows and Batocera the case
+lights' own driver, and the two Linux platforms `linux/`.
 
 ## Adding a device
 
@@ -156,7 +157,7 @@ Then two small edits:
   the two lists agree).
 
 Each device describes itself in the `status` report (`label`, `icon`, whether it has an LCD, what is connected),
-and the GNOME window and the web page build their tabs from that, so no
+and the settings pages build their tabs from that, so no
 front end needs a change. The one exception is EmuBox's Batocera menu: it
 reads its list of devices only when Batocera starts, so it keeps a fixed list
 and needs a one-line edit too.
@@ -257,9 +258,13 @@ cannot fade smoothly at that speed; it switches in one step.
 
 ## Auto mode
 
-Optional. The extension writes the focused app's id (for example
-`firefox.desktop`) to the `focused-app` setting, and only while auto mode is
-on. Everything else happens in the service (`core/look.py`, with the icon lookup in `platforms/gnome/gtk_icons.py`): it finds the
+Optional. On GNOME only the Shell knows which app has focus, so a small
+extension writes its id (for example `firefox.desktop`; an empty line for
+nothing) to `$XDG_RUNTIME_DIR/rgbhub/focused-app`, in a folder only the owner
+can open that is gone after a restart. The service watches that file
+(`platforms/gnome/focus.py`) and copies it into the `focused-app` setting.
+Either may start first or go away: both make the folder, the service reads the
+file at its start, and the extension keeps writing without it. Everything else happens in the service (`core/look.py`, with the icon lookup in `platforms/gnome/gtk_icons.py`): it finds the
 app's icon in the current icon theme, picks the icon's most striking colour
 (grouping pixels by hue, ignoring greys, then making the winner vivid enough
 for LEDs), and builds an LCD picture of the icon on black. That colour
@@ -267,7 +272,7 @@ replaces every zone colour and the picture replaces the chosen LCD image
 until focus moves on. Apps with no usable icon get the idle look, as when
 nothing is in focus (on GNOME: the LCD folder, else the wallpaper, else the
 OS logo, with that picture's main colour; `auto-idle-image` and
-`auto-idle-colour` override it). This project's own settings window falls
+`auto-idle-colour` override it). GNOME's extension settings windows fall
 back to the normal settings.
 
 On Windows the app in front is checked twice a second (`platforms/windows/focus.py`)
@@ -311,20 +316,42 @@ it switches everything back on.
   machine, which boots this same Windows, none of it starts: the lights belong
   to the real PC.
 - A settings file that cannot be read (half-saved, or with a typo) changes
-  nothing: the last good settings stay in force and the problem is logged once.
+  nothing: the last good settings stay in force, the problem is logged once,
+  and the hub does not write to the file until it is repaired.
 - The RAM helper only reports itself ready when the BIOS can be reached, so a
   missing `acpi_call` module shows as "RAM unavailable" rather than a RAM
   section that comes and goes.
 
 ## Settings
 
-Every setting and its default is listed in `core/settings_schema.py`. On
-GNOME they are stored in GSettings (schema in
-`frontends/gnome-shell/…/schemas/`, checked against that list by a test);
-on Batocera and Windows in a JSON file. The front end writes; the service watches. The
-`status` key goes the other way: the service writes a JSON report (what is
+Every setting and its default is listed in `core/settings_schema.py`. They are
+stored in a JSON file that holds only what differs from the defaults
+(`core/json_store.py`). The front end writes; the service watches. The
+`status` key goes the other way: the service reports as JSON what is
 connected, the last image error, and the lighting devices with their
-zones, effects and display names).
+zones, effects and display names. It is kept in memory only; on GNOME, where
+the settings page is in another program, `core/status_file.py` copies it to
+`~/.local/state/rgbhub/status.json` (`{}` while the hub is not running).
+
+Two programs write the settings file: the hub (the Default look, and clearing
+a request) and Konfusion, for its page. Both hold a lock on
+`settings.json.lock` while they read, change and replace the file
+(`core/filelock.py`; Konfusion has the same code), so neither undoes the
+other's change, and both keep entries they do not know. If another program
+holds the lock for more than 2 seconds the hub logs that, uses the new value,
+and does not save it; it waits that long only once until the lock is free
+again.
+
+On GNOME the settings used to be in GSettings (dconf). At a start without
+`settings.json`, `platforms/gnome/gnome_migrate.py` reads them with
+`dconf dump` and writes the file, once: every value that GNOME would have
+accepted, and none of `status`, `focused-app` and `default-action`. dconf is
+only read, so going back to an older version finds the settings as they were.
+If dconf or the settings folder fails, the hub logs why and does not start.
+Running on the defaults would be worse: the first setting saved would create
+the file, and the old settings would never be looked at again. systemd (or
+Konfusion) starts it again; during an update, the updater goes back to the
+version before.
 
 ## Updates
 
@@ -421,8 +448,8 @@ front ends show it as on when every device follows, and flipping it sets
 them all.
 
 Settings from OmenRGB-Controller are carried over on first start
-(`settings_schema.migrate`; on GNOME read from the old dconf folder with
-`dconf dump`, on Batocera by moving the old folder), and the look the owner
+(`settings_schema.migrate`; on GNOME read from its dconf folder if RGB-Hub's
+own has nothing, on Batocera by moving the old folder), and the look the owner
 had then becomes the first Default.
 
 ## IQUNIX keyboard

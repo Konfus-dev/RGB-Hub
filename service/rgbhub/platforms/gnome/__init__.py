@@ -4,12 +4,16 @@
 Devices: the OMEN PC (cooler LCD, case lights, RAM) and the IQUNIX keyboard.
 
 What this platform chooses:
-- settings:     GSettings, shared with the GNOME Shell extension
-                (frontends/gnome-shell), which is the front end
+- settings:     ~/.config/rgbhub/settings.json, edited by hand or on the
+                settings page that Konfusion shows; the page finds out what
+                the hub is doing from ~/.local/state/rgbhub/status.json.
+                Settings from when GNOME kept them (dconf) are taken over at
+                the first start (gnome_migrate.py)
 - case lights:  an OpenRGB server
 - RAM lights:   the root helper, which asks the BIOS
 - keyboard:     devices/iqunix_keyboard/via.py (a udev rule lets the owner open it)
-- what is in focus: the app the extension reports; its icon comes from the
+- what is in focus: the app the GNOME Shell extension
+                (frontends/gnome-shell) reports; its icon comes from the
                 icon theme. With nothing in focus the LCD shows what is in
                 ~/.config/rgbhub/lcd/ if anything, else the wallpaper, and
                 the lights take that picture's main colour
@@ -22,7 +26,9 @@ from pathlib import Path
 
 from gi.repository import GLib
 
+from ...core import status_file
 from ...core.hub import Hub
+from ...core.json_store import JsonSettings
 from ...core.lcd_folder import load_lcd_folder
 from ...core.look import Looks, cover_lcd
 from ...core.platform import Platform
@@ -31,32 +37,41 @@ from ..linux import openrgb
 from ..linux.glib_runtime import GLibRuntime
 from ..linux.hidraw import HidrawBus
 from ..linux.ram import HelperRamBus
-from . import gnome_migrate, gnome_theme, gtk_icons, logind
-from .gsettings_store import GSettingsStore, load_settings
+from . import focus, gnome_migrate, gnome_theme, gtk_icons, logind
 
 log = logging.getLogger(__name__)
 
 EXTENSION_UUID = "rgbhub@konfus-dev.github.io"
 
-# The extension reports the focused app as soon as it is loaded and auto
-# mode is on. Silence for this long after start means it is most likely not
-# loaded (it was left off twice: after the first install and after a rename).
+# The extension reports the focused app as soon as it is loaded. Silence for
+# this long after start means it is most likely not loaded (it was left off
+# twice: after the first install and after a rename), or that GNOME Shell
+# still runs an older version's extension, which reported elsewhere, until the
+# next login.
 FOCUS_REPORT_WAIT_S = 180
 FOCUS_REPORT_HINT = (
+    f"After installing or updating RGB Hub, log out and back in once. "
     f"Is the GNOME Shell extension switched on? Check with: gnome-extensions info "
     f"{EXTENSION_UUID} (State should be ACTIVE); if not: gnome-extensions enable "
     f"{EXTENSION_UUID}, or run install/install-user.sh again, then log out and back in."
 )
 
 # Auto mode leaves the normal look alone while one of these apps has focus.
-# The first is the window GNOME shows this project's settings in, so that
-# you see the colours you are choosing while you choose them.
+# GNOME shows its extensions' settings in them (once also this project's own).
 AUTO_IGNORED_APPS = ("org.gnome.Shell.Extensions.desktop", "org.gnome.Extensions.desktop")
 
 
-def default_schema_dir() -> Path:
-    extensions = Path(GLib.get_user_data_dir()) / "gnome-shell" / "extensions"
-    return extensions / EXTENSION_UUID / "schemas"
+def default_settings_file() -> Path:
+    return Path(GLib.get_user_config_dir()) / "rgbhub" / "settings.json"
+
+
+def default_status_file() -> Path:
+    return Path(GLib.get_user_state_dir()) / "rgbhub" / "status.json"
+
+
+def default_focus_file() -> Path:
+    """Where the extension writes (extension.js has the same path)."""
+    return Path(GLib.get_user_runtime_dir()) / "rgbhub" / "focused-app"
 
 
 def default_lcd_folder() -> Path:
@@ -98,7 +113,6 @@ def make_looks(theme, lcd_folder: Path) -> Looks:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--schema-dir", type=Path, default=default_schema_dir())
     parser.add_argument("--lcd-folder", type=Path, default=default_lcd_folder())
     parser.add_argument("--verbose", action="store_true", help="log more detail")
     args = parser.parse_args(argv)
@@ -108,12 +122,20 @@ def main(argv: list[str] | None = None) -> int:
         format="%(levelname)s %(name)s: %(message)s",
     )
 
+    settings_file = default_settings_file()
     try:
-        settings = GSettingsStore(load_settings(args.schema_dir))
-        gnome_migrate.migrate_once(settings)
-    except FileNotFoundError as error:
-        log.error("%s", error)
+        gnome_migrate.migrate_once(settings_file, dump=gnome_migrate.dconf_dump)
+    except gnome_migrate.MigrationError as error:
+        # Running on the defaults would show other lights, and the first
+        # setting saved would make a file and so end the taking over for good.
+        log.error(
+            "Not starting, because your settings from before %s could not be taken over "
+            "(they are still in dconf, unchanged): %s. The next start tries again.",
+            settings_file,
+            error,
+        )
         return 1
+    settings = JsonSettings(settings_file)
 
     runtime = GLibRuntime()
     theme = gnome_theme.DesktopTheme()
@@ -133,6 +155,9 @@ def main(argv: list[str] | None = None) -> int:
         focus_report_wait_s=FOCUS_REPORT_WAIT_S,
         focus_report_hint=FOCUS_REPORT_HINT,
     )
+    detach_status = status_file.attach(settings, default_status_file())
+    stop_following = focus.watch(runtime, settings, default_focus_file())
+    stop_watching = runtime.watch_file(str(settings_file), settings.reload)
     hub.start()
 
     theme.on_change(hub.look_again)
@@ -142,5 +167,8 @@ def main(argv: list[str] | None = None) -> int:
     log.info("RGB-Hub running (GNOME)")
     runtime.run_until_stopped()
     del sleep_watch
+    stop_following()
+    stop_watching()
     hub.stop()  # leaves the Default look on every device
+    detach_status()
     return 0

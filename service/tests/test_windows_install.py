@@ -172,24 +172,11 @@ def test_settings_never_overwritten(tmp_path):
     assert (roaming / "pictures" / "cat.png").read_bytes() == b"windows cat"
 
 
-def test_settings_read_from_gsettings_as_text(tmp_path):
-    asked = []
-
-    def run(cmd, **kw):
-        asked.append(cmd)
-        key = cmd[-1]
-        out = {"lcd-brightness": "90\n", "zone-colours": "{'RAM/Stick 1': '#DC8ADD'}\n"}
-        if key not in out:
-            return subprocess.CompletedProcess(cmd, 1, "", "No such key")
-        return subprocess.CompletedProcess(cmd, 0, out[key], "")
-
-    def parse(text):
-        return {"90": 90, "{'RAM/Stick 1': '#DC8ADD'}": {"RAM/Stick 1": "#DC8ADD"}}[text]
-
-    values = ws.read_gsettings(tmp_path / "schemas", run=run, parse=parse)
-    assert values == {"lcd-brightness": 90, "zone-colours": {"RAM/Stick 1": "#DC8ADD"}}
-    assert asked[0][:5] == ["gsettings", "--schemadir", str(tmp_path / "schemas"), "get", ws.SCHEMA]
-    assert {cmd[-1] for cmd in asked} == set(DEFAULTS) - set(ws.NOT_COPIED)
+def test_settings_read_from_ubuntus_settings_file(tmp_path, capsys):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"lcd-brightness": 90, "default-action": "save", "_note": 1}))
+    assert ws.main(["dump", "--settings", str(path)]) == 0
+    assert json.loads(capsys.readouterr().out) == {"lcd-brightness": 90}
 
 
 # ---- the update layout ------------------------------------------------------------

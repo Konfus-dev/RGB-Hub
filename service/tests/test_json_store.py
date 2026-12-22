@@ -148,3 +148,40 @@ def test_saving_keeps_a_front_ends_edit_not_yet_reloaded(tmp_path):
     data = json.loads(path.read_text())
     assert data["device-brightness"] == {"OMEN-PC": 40} and "default-look" in data
     assert seen == ["device-brightness", "default-look"]
+
+
+def test_a_file_that_cannot_be_read_is_never_replaced(tmp_path, caplog):
+    # Hand-edited with a typo in it, and the hub saves something of its own:
+    # writing what we have (at start: only defaults) would wipe the owner's file.
+    path = tmp_path / "settings.json"
+    for text in ('{"zone-colours": {"RAM/Stick 1": "#DC8ADD"},}', '["not", "an", "object"]'):
+        path.write_text(text)
+        store = JsonSettings(path)
+        store.set("default-look", '{"lcd-brightness": 30}')
+        assert path.read_text() == text
+        assert store.get("default-look") == '{"lcd-brightness": 30}'  # still used meanwhile
+        assert any("not saved" in r.getMessage() for r in caplog.records)
+        path.write_text('{"lcd-brightness": 40}')  # repaired
+        store.set("lcd-fit", "fit")
+        assert json.loads(path.read_text()) == {"lcd-brightness": 40, "lcd-fit": "fit"}
+
+
+def test_an_empty_file_can_be_written_again(tmp_path):
+    # Left by a power cut: there is nothing in it to keep.
+    path = tmp_path / "settings.json"
+    path.write_text("")
+    JsonSettings(path).set("lcd-brightness", 40)
+    assert json.loads(path.read_text()) == {"lcd-brightness": 40}
+
+
+def test_entries_we_do_not_understand_are_kept_when_writing(tmp_path):
+    # A misspelt key, or one of a newer version we went back from.
+    path = tmp_path / "settings.json"
+    odd = {"lcd-brightnes": 30, "lcd-fit": 5, "ring-colour": "#FF0000"}
+    path.write_text(json.dumps({**odd, "status": "{}"}))
+    store = JsonSettings(path)
+    store.set("lcd-brightness", 40)
+    assert json.loads(path.read_text()) == {**odd, "lcd-brightness": 40}
+    store.set("lcd-fit", "fit")
+    store.set("lcd-fit", "fill")  # the default again: the bad value does not come back
+    assert "lcd-fit" not in json.loads(path.read_text())

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Copy RGB-Hub's settings from Ubuntu to Windows, once (install-windows.sh runs this).
 
-    python3 windows_settings.py dump --schema-dir DIR > values.json
-        (as the owner) every setting from Ubuntu's GSettings, as JSON
+    python3 windows_settings.py dump --settings ~/.config/rgbhub/settings.json > values.json
+        (as the owner) the settings Ubuntu has, as JSON
     python3 windows_settings.py seed --values values.json --windows-mount /mnt/windows
             --user jercl --ubuntu-config ~/.config/rgbhub
         writes C:\\Users\\<user>\\AppData\\Roaming\\rgbhub\\settings.json, only if it
@@ -21,7 +21,6 @@ import argparse
 import json
 import os
 import shutil
-import subprocess
 import sys
 from pathlib import Path, PureWindowsPath
 
@@ -29,32 +28,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "service"))
 
 from rgbhub.core.settings_schema import DEFAULTS, valid  # noqa: E402
 
-SCHEMA = "org.gnome.shell.extensions.rgbhub"
 # The hub's and the desktop's own, not the owner's choices.
 NOT_COPIED = ("status", "focused-app", "default-action")
 BAD_NAME_CHARACTERS = '<>:"/\\|?*'
 
 
-def parse_gvariant(text: str):
-    """What `gsettings get` prints, as a plain Python value (GLib's own parser)."""
-    from gi.repository import GLib
-
-    return GLib.Variant.parse(None, text, None, None).unpack()
-
-
-def read_gsettings(schema_dir: Path, run=subprocess.run, parse=parse_gvariant) -> dict:
-    """Every copied setting Ubuntu has, read with `gsettings get`."""
-    values = {}
-    for key in DEFAULTS:
-        if key in NOT_COPIED:
-            continue
-        cmd = ["gsettings", "--schemadir", str(schema_dir), "get", SCHEMA, key]
-        done = run(cmd, capture_output=True, text=True, timeout=30)
-        if done.returncode != 0:
-            print(f"    (setting {key} not read: {done.stderr.strip()})", file=sys.stderr)
-            continue
-        values[key] = parse(done.stdout.strip())
-    return values
+def read_settings(path: Path) -> dict:
+    """Every copied setting in Ubuntu's settings file."""
+    values = json.loads(path.read_text(encoding="utf-8"))
+    return {key: values[key] for key in DEFAULTS if key in values and key not in NOT_COPIED}
 
 
 class _Pictures:
@@ -150,7 +132,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     dump = sub.add_parser("dump", help="print Ubuntu's settings as JSON")
-    dump.add_argument("--schema-dir", type=Path, required=True)
+    dump.add_argument("--settings", type=Path, required=True)
     put = sub.add_parser("seed", help="write the Windows settings if missing")
     put.add_argument("--values", type=Path, required=True)
     put.add_argument("--windows-mount", type=Path, required=True)
@@ -158,7 +140,7 @@ def main(argv=None) -> int:
     put.add_argument("--ubuntu-config", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "dump":
-        json.dump(read_gsettings(args.schema_dir), sys.stdout)
+        json.dump(read_settings(args.settings), sys.stdout)
         return 0
     values = json.loads(args.values.read_text())
     home = args.windows_mount / "Users" / args.user

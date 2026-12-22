@@ -209,3 +209,41 @@ def test_hidapi_read_zero_timeout_polls():
     port = bus.open(bus.find(match))
     assert port.read(0) is None
     assert module.read_timeouts[-1] >= 1
+
+
+def test_settings_are_what_a_json_file_can_hold():
+    """settings_schema.py is the contract with every front end. The JSON store
+    checks a table's entries against TABLE_VALUES, so every table is there."""
+    import json
+
+    from rgbhub.core.json_store import VOLATILE
+    from rgbhub.core.settings_schema import DEFAULT_KEYS, DEFAULTS, TABLE_VALUES, valid
+
+    assert json.loads(json.dumps(DEFAULTS)) == DEFAULTS
+    assert all(valid(key, default) for key, default in DEFAULTS.items())
+    assert set(TABLE_VALUES) == {k for k, default in DEFAULTS.items() if isinstance(default, dict)}
+    assert {*DEFAULT_KEYS, *VOLATILE} <= set(DEFAULTS)
+
+
+def test_the_json_store_keeps_every_setting(tmp_path):
+    from rgbhub.core.json_store import VOLATILE, JsonSettings
+    from rgbhub.core.settings_schema import DEFAULTS, TABLE_VALUES
+
+    path = tmp_path / "settings.json"
+    other = {bool: True, int: 7, str: "x"}
+    values = {
+        key: {"OMEN-PC": other[TABLE_VALUES[key]]}
+        if isinstance(default, dict)
+        else ["/a b.png"]
+        if isinstance(default, list)
+        else not default
+        if isinstance(default, bool)
+        else other[type(default)]
+        for key, default in DEFAULTS.items()
+    }
+    store = JsonSettings(path)
+    for key, value in values.items():
+        store.set(key, value)
+    again = JsonSettings(path)
+    for key, value in values.items():
+        assert again.get(key) == (DEFAULTS[key] if key in VOLATILE else value), key

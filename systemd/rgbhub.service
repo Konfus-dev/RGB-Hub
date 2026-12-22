@@ -10,9 +10,6 @@ PartOf=openrgb-server.service
 [Service]
 # Runs the active version: `current` points into versions/ (or, after
 # `install-user.sh --dev`, at the working copy).
-# Rebuild the compiled settings list first, so a new version with new
-# settings never starts against an old list.
-ExecStartPre=/usr/bin/glib-compile-schemas %h/.local/share/rgbhub/current/frontends/gnome-shell/rgbhub@konfus-dev.github.io/schemas
 ExecStart=%h/.local/share/rgbhub/current/.venv/bin/python -m rgbhub
 Restart=on-failure
 RestartSec=5

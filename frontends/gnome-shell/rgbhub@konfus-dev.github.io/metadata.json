@@ -1,8 +1,7 @@
 {
     "uuid": "rgbhub@konfus-dev.github.io",
     "name": "RGB Hub",
-    "description": "One place for every lit device: the HP OMEN 45L's cooler LCD, case lights and RAM, and the IQUNIX keyboard. Needs the rgbhub background service from the same project.",
+    "description": "Tells the RGB Hub background service which app has focus, so that lights and cooler screen can follow it (auto mode). Has no window or button of its own.",
     "shell-version": ["50"],
-    "settings-schema": "org.gnome.shell.extensions.rgbhub",
     "url": "https://github.com/Konfus-dev/RGB-Hub"
 }

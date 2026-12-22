@@ -93,7 +93,7 @@ def main(argv: list[str]) -> int:
         if gsettings("get", SCHEMA, "disable-user-extensions") == "true":
             print(
                 "WARNING: GNOME has all user extensions switched off (the Extensions app's "
-                "main switch). Switch them on for the RGB Hub button and auto mode.",
+                "main switch). Switch them on for RGB Hub's auto mode.",
                 file=sys.stderr,
             )
         if parse_list(gsettings("get", SCHEMA, "enabled-extensions")).count(uuid) != 1:

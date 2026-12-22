@@ -98,6 +98,10 @@ ALLOWED = {
 }
 I2C_MENTION = re.compile(r"i2c", re.IGNORECASE)
 
+# fcntl is how a program would send the bus requests (ioctl, forbidden above), so
+# only this file may import it, for the lock on settings.json (flock).
+FCNTL_FILE = "service/rgbhub/core/filelock.py"
+
 
 def code_files():
     for path in sorted(REPO.rglob("*")):
@@ -145,7 +149,7 @@ def test_nothing_reaches_the_ram_bus_directly(pattern, why):
         f"{name}:{number}: {line.strip()}"
         for name, text in FILES
         for number, line in enumerate(text.splitlines(), 1)
-        if regex.search(line)
+        if regex.search(line) and not (name == FCNTL_FILE and line.strip() == "import fcntl")
     ]
     assert hits == [], f"{why} found; this jams the RAM bus on the OMEN 45L:\n" + "\n".join(hits)
 
@@ -317,6 +321,13 @@ def test_setup_only_loads_the_module():
     ]
 
 
+def test_fcntl_is_only_used_to_lock_a_file():
+    text = dict(FILES)[FCNTL_FILE]
+    used = set(re.findall(r"\bfcntl\b(?:\.\w+)?", re.sub(r'""".*?"""', "", text, flags=re.DOTALL)))
+    assert used == {"fcntl", "fcntl.flock", "fcntl.LOCK_EX", "fcntl.LOCK_NB", "fcntl.LOCK_UN"}
+    assert "/dev" not in text
+
+
 # --- programs the service may start --------------------------------------------
 
 # Every place in the Python code that starts another program, and why it is safe.
@@ -339,7 +350,6 @@ ALLOWED_PROGRAMS = {
         "updater (Windows): pip from pip.whl for a version, its self-check (launcher.py), "
         "schtasks /End and /Run of the hub's task, tasklist (is the hub running)"
     ),
-    "install/windows_settings.py": "gsettings get of RGB-Hub's own schema (installer)",
     "service/rgbhub/updater/stable.py": "updater: its own new copy, once, with --check",
 }
 STARTS_PROGRAM = re.compile(r"\bsubprocess\b|\bos\.(?:system|popen|exec\w*|spawn\w*)\b")

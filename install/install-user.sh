@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Per-user install for RGB-Hub. Run WITHOUT sudo:
-#     bash install/install-user.sh [--release | --dev] [--allow-detector-scan]
-# Safe to run again.
+#     bash install/install-user.sh [--release | --dev] [--allow-detector-scan] [--standalone]
+# Safe to run again. On a PC with Konfusion it does nothing: there RGB Hub is
+# installed, started and updated by Konfusion.
 #
 # --release  (the default) install the latest commit of this repo's `main`
 #            branch (changes not committed to main are left out) into
@@ -16,16 +17,19 @@
 # --allow-detector-scan  agree in advance to OpenRGB's one full hardware
 #                        scan, if it is needed (otherwise you are asked;
 #                        see install/openrgb-detector-scan.sh)
+# --standalone  install it on its own although Konfusion is here
 set -euo pipefail
 
-usage="Usage: bash install/install-user.sh [--release | --dev] [--allow-detector-scan]"
+usage="Usage: bash install/install-user.sh [--release | --dev] [--allow-detector-scan] [--standalone]"
 allow_scan=
 mode=release
+standalone=
 for arg in "$@"; do
     case "$arg" in
         --allow-detector-scan) allow_scan=--yes ;;
         --release) mode=release ;;
         --dev) mode=dev ;;
+        --standalone) standalone=1 ;;
         *)
             echo "$usage" >&2
             exit 2
@@ -38,6 +42,11 @@ if [[ $EUID -eq 0 ]]; then
     exit 1
 fi
 
+if [[ -z $standalone && -e "$HOME/.local/share/konfusion/hub/konfusion_client.py" ]]; then
+    echo "Konfusion manages RGB Hub on this PC; use Konfusion's Settings"
+    exit 0
+fi
+
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=install/never-backwards.sh
 source "$repo/install/never-backwards.sh"
@@ -47,9 +56,6 @@ current="$root/current"           # -> versions/<commit>, or the working copy (-
 py="$current/.venv/bin/python"
 extensions="$HOME/.local/share/gnome-shell/extensions"
 units="$HOME/.config/systemd/user"
-app_id=io.github.konfus_dev.RGBHub
-applications="$HOME/.local/share/applications"
-icons="$HOME/.local/share/icons"
 
 # --- From before RGB-Hub (OmenRGB-Controller) ----------------------------------
 # Its settings and files are taken over by the hub itself on first start.
@@ -129,16 +135,6 @@ if [[ -e "$extensions/$uuid" && ! -L "$extensions/$uuid" ]]; then
     exit 1
 fi
 ln -sfn "$current/frontends/gnome-shell/$uuid" "$extensions/$uuid"
-glib-compile-schemas --strict "$current/frontends/gnome-shell/$uuid/schemas"
-
-echo "==> App launcher ('RGB Hub' in Activities and the app grid)"
-mkdir -p "$applications" "$icons/hicolor/scalable/apps"
-install -m 0644 "$current/frontends/gnome-shell/rgbhub.desktop" "$applications/$app_id.desktop"
-install -m 0644 "$current/frontends/gnome-shell/icons/hicolor/scalable/apps/$app_id.svg" \
-    "$icons/hicolor/scalable/apps/$app_id.svg"
-# Only caches; the launcher works without them.
-update-desktop-database "$applications" 2>/dev/null || true
-gtk-update-icon-cache -q -t "$icons/hicolor" 2>/dev/null || true
 
 echo "==> OpenRGB limited to the case-light board"
 orgb="$HOME/.config/rgbhub/openrgb"
@@ -210,5 +206,5 @@ if [[ $mode == release ]]; then
 fi
 
 echo
-echo "Done. If this is the first install (or the first since the rename"
-echo "from OmenRGB-Controller): log out and back in once for the menu button."
+echo "Done. After the first install, or when the extension has changed: log out"
+echo "and back in once, so that auto mode can follow the app in focus."

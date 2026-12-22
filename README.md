@@ -42,9 +42,10 @@ own risk.
 - **Smooth and light:** colours glide and the LCD crossfades when something
   changes, everything goes dark when the PC sleeps, and the service does
   almost nothing while the lights are steady.
-- **One place:** an "RGB Hub" button next to Wi-Fi and Bluetooth that
-  opens a settings window with an Auto tab and a tab per device. On Windows
-  it is an icon in the tray that opens the same kind of window.
+- **One place:** on Ubuntu, RGB Hub's page in
+  [Konfusion](https://github.com/Konfus-dev/OS-Configs-And-Tools), or a short
+  settings file. On Windows an icon in the tray opens a settings window with
+  an Auto tab and a tab per device.
 - **Stays up to date:** each installed copy follows `main` on GitHub by
   itself, only forwards, and goes back to the old version if the new one
   does not start.
@@ -90,14 +91,41 @@ sudo bash install/setup.sh
 #    agree, or add --allow-detector-scan to agree in advance.
 bash install/install-user.sh
 
-# 3. Log out and back in. Only if the button is still missing afterwards:
+# 3. Log out and back in, so that auto mode can follow the app in focus.
+#    Only if it still does not afterwards:
 gnome-extensions enable rgbhub@konfus-dev.github.io
 ```
 
-The "RGB Hub" button now appears in the top-right menu. Press it to open
-the settings window (or bring it to the front if it is already open).
-The installer also adds an "RGB Hub" launcher, so the settings window can be
-found in Activities search and the app grid like any other app.
+If Konfusion is on this PC, step 2 only says so and stops: Konfusion
+installs, starts and updates RGB Hub then. `--standalone` installs it on its
+own all the same.
+
+RGB Hub has no window or menu button of its own on Ubuntu. Its settings are
+in `~/.config/rgbhub/settings.json`, which Konfusion's page changes for you
+and which you can edit by hand: the hub follows as soon as the file is saved.
+It holds only what differs from the defaults; every setting is listed in
+[core/settings_schema.py](service/rgbhub/core/settings_schema.py). For
+example:
+
+```json
+{
+    "lcd-image": "/home/me/Pictures/cat.jpg",
+    "zone-colours": {"HP Omen 30L/Omen Logo": "#DC8ADD"},
+    "auto-devices": {"OMEN-PC": true}
+}
+```
+
+With a mistake in the file the hub keeps the settings it had, says so in its
+log, and does not write to the file until it is repaired.
+
+**Coming from a version with the button and window:** your settings, which
+GNOME kept in dconf, are taken over into that file at the first start, once.
+What is in dconf stays there. If dconf cannot be read, the hub does not start
+(rather than show other lights and start an empty file) and tries again; its
+log says why. If you delete the file later, the next start takes the old
+settings from dconf again. Until you log out and back in once, the old button
+is still there but opens nothing, and auto mode shows the look for "nothing in
+focus".
 
 Two ways to run it:
 
@@ -113,8 +141,8 @@ The installed copy keeps itself up to date: shortly after start-up and then
 every hour it looks at `main` on GitHub, and if there is a newer commit it
 installs it beside the current one, checks it, switches to it and restarts
 the hub. If the new version does not start, it goes back to the one before.
-It only ever moves forward. Your settings are never touched; a new version
-of the extension takes effect at your next login.
+It only ever moves forward. Your settings are kept; a new version of the
+extension takes effect at your next login.
 
 Updates only come from GitHub, so a commit reaches your systems once it is
 pushed to `main` there. Until then the updater logs that GitHub's `main` is
@@ -137,15 +165,16 @@ Each version lives in `~/.local/share/rgbhub/versions/<commit>/`;
 ## How it works
 
 ```
- GNOME Shell extension  --settings-->  rgbhub hub ---> OMEN-PC ---------> cooler LCD (USB)
- (button + settings window)            (Python, runs      |  \---------> OpenRGB server --> case lights
-                                        at login)         |   \--------> root helper --> BIOS --> RAM lights
+ settings.json  ---------------------> rgbhub hub ---> OMEN-PC ---------> cooler LCD (USB)
+ (Konfusion's page, or by hand)        (Python, runs      |  \---------> OpenRGB server --> case lights
+ GNOME Shell extension  --app in --->   at login)         |   \--------> root helper --> BIOS --> RAM lights
+                          focus
                                                           \-> IQUNIX-KEYBOARD --> keyboard (USB, VIA)
 ```
 
-The extension never touches hardware; it only saves settings. The hub
-watches those settings and tells each device what to show. The LCD forgets its picture unless
-it is re-sent, so the service sends it twice a second (this costs almost no
+Neither touches hardware: the page only saves settings, and the extension
+only says which app is in focus. The hub watches both and tells each device
+what to show. The LCD forgets its picture unless it is re-sent, so the service sends it twice a second (this costs almost no
 CPU).
 
 Only one piece runs as root: a small helper that passes RAM lighting
@@ -294,7 +323,7 @@ The code is meant to be easy to change and to extend to other systems.
 | `service/rgbhub/devices/` | One folder per device (`omen_pc/`, `iqunix_keyboard/`) with its protocol code and model facts: zone and effect names, hidden zones, colour correction. |
 | `service/rgbhub/platforms/` | One folder per system (`gnome/`, `batocera/`, `windows/`) that picks platform code and wires in that system's settings storage, timers and "what is in focus"; `linux/` holds what the two Linux ones share: `hidraw.py` (USB devices), `ram.py` (RAM writes), `openrgb.py` (case lights), `glib_runtime.py` (event loop). |
 | `service/rgbhub/updater/` | The self-updater. Standard library only. |
-| `frontends/` | What you see and touch: the GNOME Shell extension, the Batocera service switch and game hook, the settings web page and the Windows notes. A front end only reads and writes settings. |
+| `frontends/` | What you see and touch, and what reports the app or game in focus: the GNOME Shell extension, the Batocera service switch and game hook, the settings web page and the Windows notes. A front end only reads and writes settings. |
 | `helper/` | The small helpers with full rights for RAM lights (desktop Linux, Windows). |
 | `install/`, `systemd/` | Set-up scripts and service definitions. |
 
@@ -324,9 +353,8 @@ service then runs straight from your working copy (its `.venv`) and the
 updater pauses; `bash install/install-user.sh --release` goes back to
 following `main`. While in `--dev`:
 after editing the service: `systemctl --user restart rgbhub`;
-after editing the settings list: `bash install/install-user.sh --dev`;
 after editing the root helper: `sudo bash install/setup.sh`;
-after editing the extension's menu button: log out and back in.
+after editing the extension: log out and back in.
 
 To run the tests:
 
@@ -344,9 +372,8 @@ journalctl --user -u openrgb-server -e    # what OpenRGB is doing
 journalctl -u rgbhub-ram -e              # what the RAM helper is doing
 systemctl --user status rgbhub openrgb-server
 
-# What the service currently sees:
-gsettings --schemadir ~/.local/share/gnome-shell/extensions/rgbhub@konfus-dev.github.io/schemas \
-    get org.gnome.shell.extensions.rgbhub status
+cat ~/.local/state/rgbhub/status.json    # what the service currently sees ({}: not running)
+cat "$XDG_RUNTIME_DIR/rgbhub/focused-app" # the app in focus, as the extension reports it
 ```
 
 - **LCD shows the OMEN logo:** no image chosen, or the service is not
@@ -356,9 +383,8 @@ gsettings --schemadir ~/.local/share/gnome-shell/extensions/rgbhub@konfus-dev.gi
 - **RAM lights do not react:** check `systemctl status rgbhub-ram.socket`
   and that `lsmod | grep acpi_call` shows the module.
 - **Auto mode does nothing:** it needs the extension, so log out and back in
-  after installing. Apps without an icon in your icon theme get the same
-  look as nothing in focus (the wallpaper); this project's own settings
-  window keeps your normal look, so you see what you are choosing.
+  after installing or updating. Apps without an icon in your icon theme get
+  the same look as nothing in focus (the wallpaper).
 - **After a full power-off** the LCD shows the logo, and the RAM its
   rainbow, until you log in. The keyboard keeps the Default look.
 - **Keyboard not found:** `sudo bash install/setup.sh` gives you access to
@@ -379,7 +405,8 @@ rm ~/.local/share/gnome-shell/extensions/rgbhub@konfus-dev.github.io
 rm ~/.local/share/applications/io.github.konfus_dev.RGBHub.desktop \
    ~/.local/share/icons/hicolor/scalable/apps/io.github.konfus_dev.RGBHub.svg
 rm -r ~/.local/share/rgbhub
-rm -r ~/.config/rgbhub
+rm -r ~/.config/rgbhub ~/.local/state/rgbhub
+dconf reset -f /org/gnome/shell/extensions/rgbhub/   # settings of older versions
 sudo systemctl disable --now rgbhub-ram.socket rgbhub-ram.service
 sudo rm /etc/systemd/system/rgbhub-ram.socket /etc/systemd/system/rgbhub-ram.service
 sudo rm -r /usr/local/lib/rgbhub

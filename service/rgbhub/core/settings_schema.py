@@ -4,9 +4,6 @@
 This is the contract between the hub and its front ends: a front end
 writes these, the hub acts on them and writes "status" back.
 
-Stores that need their own description of the keys (the GSettings schema in
-frontends/gnome-shell/.../schemas) must match this list; a test checks it.
-
 Settings that belong to one hub device are tables keyed by its id
 ("OMEN-PC", "IQUNIX-KEYBOARD"). Lighting settings are keyed by the name of
 the lighting device inside it ("HP Omen 30L", "RAM", "IQUNIX MG65").
@@ -48,8 +45,7 @@ DEFAULTS: dict[str, bool | int | str | list | dict] = {
 
 # What the entries of each table setting hold (their keys are always names).
 # A colour where a number belongs, or the other way round, would trip up the
-# code that uses it, so stores that cannot enforce types themselves (a JSON
-# file) check against this.
+# code that uses it, so the JSON store checks against this.
 TABLE_VALUES: dict[str, type] = {
     "device-enabled": bool,
     "device-brightness": int,

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The "RGB Hub" app-grid launcher on GNOME: the .desktop, the icon, the installers."""
+"""The "RGB Hub" app-grid launcher on GNOME: the .desktop, the icon, the updater."""
 
 import configparser
 import shutil
@@ -47,19 +47,6 @@ def test_icon_is_valid_svg_with_a_square_viewbox():
     assert root.tag == "{http://www.w3.org/2000/svg}svg"
     _, _, w, h = (float(x) for x in root.get("viewBox").split())
     assert w == h
-
-
-def test_install_user_installs_through_current():
-    script = (REPO / "install/install-user.sh").read_text()
-    assert '"$current/frontends/gnome-shell/rgbhub.desktop"' in script
-    assert f"app_id={APP_ID}" in script
-    assert '"$applications/$app_id.desktop"' in script
-    assert '"$icons/hicolor/scalable/apps/$app_id.svg"' in script
-    assert "$HOME/.local/share/applications" in script and "$HOME/.local/share/icons" in script
-    assert '"$current/frontends/gnome-shell/icons/hicolor/scalable/apps/$app_id.svg"' in script
-    assert "update-desktop-database" in script
-    assert "gtk-update-icon-cache" in script
-    subprocess.run(["bash", "-n", str(REPO / "install/install-user.sh")], check=True)
 
 
 def _launcher_version(layout, sha, marker):

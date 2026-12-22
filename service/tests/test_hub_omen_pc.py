@@ -3,13 +3,11 @@ import json
 from pathlib import Path
 
 import pytest
-from gi.repository import GLib
 
 from rgbhub.core.hub import Hub
 from rgbhub.core.image_prep import ImageError
 from rgbhub.core.lights import DeviceInfo, EffectOptions
 from rgbhub.devices.omen_pc import OmenPc
-from rgbhub.platforms.gnome.gsettings_store import GSettingsStore as Store
 
 
 class Rig:
@@ -73,15 +71,15 @@ def Service(
 
 
 def set_auto(settings, on=True):
-    settings.set_value("auto-devices", GLib.Variant("a{sb}", {"OMEN-PC": on}))
+    settings.set("auto-devices", {"OMEN-PC": on})
 
 
 def lights_on(settings, on=True):
-    settings.set_value("device-enabled", GLib.Variant("a{sb}", {"OMEN-PC": on}))
+    settings.set("device-enabled", {"OMEN-PC": on})
 
 
 def brightness(settings, percent):
-    settings.set_value("device-brightness", GLib.Variant("a{si}", {"OMEN-PC": percent}))
+    settings.set("device-brightness", {"OMEN-PC": percent})
 
 
 class FakeStreamer:
@@ -174,9 +172,9 @@ class FakePrepare:
 
 @pytest.fixture
 def parts(settings):
-    settings.set_string("lcd-image", "/pics/cat.png")
+    settings.set("lcd-image", "/pics/cat.png")
     streamer, lights, prepare = FakeStreamer(), FakeLights(), FakePrepare()
-    service = Service(Store(settings), streamer, lights, prepare)
+    service = Service(settings, streamer, lights, prepare)
     yield service, settings, streamer, lights, prepare
     service.stop()
 
@@ -184,7 +182,7 @@ def parts(settings):
 def status(settings):
     """The status report, with the OMEN-PC's part flattened as it was
     before there were several devices."""
-    report = json.loads(settings.get_string("status"))
+    report = json.loads(settings.get("status"))
     if not report:
         return report
     pc = report["devices"][0]
@@ -230,7 +228,7 @@ def test_start_applies_everything_once(parts):
 def test_image_change_calls_prepare_and_set_image(parts):
     service, settings, streamer, _lights, prepare = parts
     service.start()
-    settings.set_string("lcd-image", "/pics/dog.png")
+    settings.set("lcd-image", "/pics/dog.png")
     service.on_changed("lcd-image")
     assert prepare.calls[-1] == (Path("/pics/dog.png"), "fill")
     assert streamer.images[-1] == b"jpeg of dog.png (fill)"
@@ -239,7 +237,7 @@ def test_image_change_calls_prepare_and_set_image(parts):
 def test_fit_change_reprepares_image(parts):
     service, settings, streamer, _lights, _prepare = parts
     service.start()
-    settings.set_string("lcd-fit", "fit")
+    settings.set("lcd-fit", "fit")
     service.on_changed("lcd-fit")
     assert streamer.images[-1] == b"jpeg of cat.png (fit)"
 
@@ -248,7 +246,7 @@ def test_bad_image_keeps_previous_and_reports(parts):
     service, settings, streamer, _lights, prepare = parts
     service.start()
     prepare.error = "boom"
-    settings.set_string("lcd-image", "/pics/broken.png")
+    settings.set("lcd-image", "/pics/broken.png")
     service.on_changed("lcd-image")
     assert streamer.images == [b"jpeg of cat.png (fill)"]  # nothing new was sent
     assert status(settings)["error"] == "boom"
@@ -267,7 +265,7 @@ def test_good_image_clears_error(parts):
 def test_empty_image_path_clears_image(parts):
     service, settings, streamer, _lights, prepare = parts
     service.start()
-    settings.set_string("lcd-image", "")
+    settings.set("lcd-image", "")
     service.on_changed("lcd-image")
     assert streamer.images[-1] is None
     assert len(prepare.calls) == 1  # prepare was not asked to open ""
@@ -276,10 +274,10 @@ def test_empty_image_path_clears_image(parts):
 def test_lcd_disabled_means_brightness_zero(parts):
     service, settings, streamer, _lights, _prepare = parts
     service.start()
-    settings.set_boolean("lcd-enabled", False)
+    settings.set("lcd-enabled", False)
     service.on_changed("lcd-enabled")
     assert streamer.brightness[-1] == 0
-    settings.set_boolean("lcd-enabled", True)
+    settings.set("lcd-enabled", True)
     service.on_changed("lcd-enabled")
     assert streamer.brightness[-1] == 80
 
@@ -287,7 +285,7 @@ def test_lcd_disabled_means_brightness_zero(parts):
 def test_lcd_brightness_change(parts):
     service, settings, streamer, _lights, _prepare = parts
     service.start()
-    settings.set_int("lcd-brightness", 35)
+    settings.set("lcd-brightness", 35)
     service.on_changed("lcd-brightness")
     assert streamer.brightness[-1] == 35
 
@@ -297,8 +295,8 @@ def test_light_keys_trigger_apply(parts):
     service.start()
     lights_on(settings, False)
     brightness(settings, 40)
-    settings.set_value("device-modes", GLib.Variant("a{ss}", {"Case": "Off"}))
-    settings.set_value("zone-colours", GLib.Variant("a{ss}", {"Case/Logo": "#FF0000"}))
+    settings.set("device-modes", {"Case": "Off"})
+    settings.set("zone-colours", {"Case/Logo": "#FF0000"})
     for key in ("device-enabled", "device-brightness", "device-modes", "zone-colours"):
         before = len(lights.applied)
         service.on_changed(key)
@@ -316,7 +314,7 @@ def test_status_key_change_is_ignored(parts):
 
 def test_lights_reconnect_reapplies(settings):
     lights = FakeLights(available=False)
-    service = Service(Store(settings), FakeStreamer(), lights, FakePrepare())
+    service = Service(settings, FakeStreamer(), lights, FakePrepare())
     service.start()
     assert lights.applied == [] and status(settings)["openrgb"] is False
     lights.available = True
@@ -329,7 +327,7 @@ def test_lights_reconnect_reapplies(settings):
 
 def test_openrgb_down_does_not_touch_lcd(settings):
     streamer = FakeStreamer()
-    service = Service(Store(settings), streamer, FakeLights(available=False), FakePrepare())
+    service = Service(settings, streamer, FakeLights(available=False), FakePrepare())
     service.start()
     service.tick_slow()
     assert streamer.reconnect_ticks >= 1
@@ -341,12 +339,9 @@ def test_status_written_only_when_changed(parts):
     service, settings, _streamer, _lights, _prepare = parts
     service.start()
     writes = []
-    settings.connect("changed::status", lambda *_: writes.append(1))
+    settings.subscribe(writes.append)
     service.publish_status()
     service.publish_status()
-    context = GLib.MainContext.default()
-    while context.iteration(False):
-        pass
     assert writes == []  # start() already published this exact status
 
 
@@ -365,7 +360,7 @@ def test_openrgb_going_away_is_noticed_and_recovered(parts):
 @pytest.fixture
 def with_ram(settings):
     ram = FakeLights(name="RAM")
-    service = Service(Store(settings), FakeStreamer(), FakeLights(), FakePrepare(), ram=ram)
+    service = Service(settings, FakeStreamer(), FakeLights(), FakePrepare(), ram=ram)
     yield service, settings, ram
     service.stop()
 
@@ -431,7 +426,7 @@ def test_a_failing_tick_does_not_stop_its_timer():
 
 def test_ram_helper_appearing_later_is_picked_up(settings):
     ram = FakeLights(available=False, name="RAM")
-    service = Service(Store(settings), FakeStreamer(), FakeLights(), FakePrepare(), ram=ram)
+    service = Service(settings, FakeStreamer(), FakeLights(), FakePrepare(), ram=ram)
     service.start()
     assert status(settings)["ram"] is False and ram.applied == []
     ram.available = True
@@ -442,7 +437,7 @@ def test_ram_helper_appearing_later_is_picked_up(settings):
 
 def test_status_uses_friendly_names_where_known(settings):
     service = Service(
-        Store(settings),
+        settings,
         FakeStreamer(),
         FakeLights(),
         FakePrepare(),
@@ -459,9 +454,9 @@ def test_status_uses_friendly_names_where_known(settings):
 def test_effect_options_reach_both_kinds_of_light(with_ram):
     service, settings, ram = with_ram
     service.start()
-    settings.set_value("device-speeds", GLib.Variant("a{si}", {"RAM": 80}))
-    settings.set_value("device-min-brightness", GLib.Variant("a{si}", {"RAM": 10}))
-    settings.set_value("device-max-brightness", GLib.Variant("a{si}", {"RAM": 90}))
+    settings.set("device-speeds", {"RAM": 80})
+    settings.set("device-min-brightness", {"RAM": 10})
+    settings.set("device-max-brightness", {"RAM": 90})
     for key in ("device-speeds", "device-min-brightness", "device-max-brightness"):
         service.on_changed(key)
     service.flush_lights()
@@ -471,7 +466,7 @@ def test_effect_options_reach_both_kinds_of_light(with_ram):
 
 def test_new_setting_defaults(settings):
     for key in ("device-speeds", "device-min-brightness", "device-max-brightness"):
-        assert settings.get_value(key).unpack() == {}
+        assert settings.get(key) == {}
 
 
 def test_animation_timer_only_runs_while_something_is_animated(parts):
@@ -491,7 +486,7 @@ def test_stopping_clears_the_status_so_the_window_knows(parts):
     service.start()
     assert status(settings) != {}
     service.stop()
-    assert settings.get_string("status") == "{}"
+    assert settings.get("status") == "{}"
 
 
 def test_edited_image_file_is_reloaded(parts):
@@ -549,17 +544,17 @@ class FakeLooks:
 
 @pytest.fixture
 def auto(settings):
-    settings.set_string("lcd-image", "/pics/cat.png")
-    settings.set_value("zone-colours", GLib.Variant("a{ss}", {"Case/Logo": "#0000FF"}))
+    settings.set("lcd-image", "/pics/cat.png")
+    settings.set("zone-colours", {"Case/Logo": "#0000FF"})
     streamer, lights = FakeStreamer(), FakeLights()
-    service = Service(Store(settings), streamer, lights, FakePrepare(), looks=FakeLooks())
+    service = Service(settings, streamer, lights, FakePrepare(), looks=FakeLooks())
     service.start()
     yield service, settings, streamer, lights
     service.stop()
 
 
 def focus(service, settings, app_id):
-    settings.set_string("focused-app", app_id)
+    settings.set("focused-app", app_id)
     service.on_changed("focused-app")
     service.flush_lights()
 
@@ -595,12 +590,12 @@ def test_unknown_app_falls_back_to_the_normal_settings(auto):
 def test_lights_and_lcd_can_follow_separately(auto):
     service, settings, streamer, lights = auto
     set_auto(settings, True)
-    settings.set_boolean("auto-lcd", False)
+    settings.set("auto-lcd", False)
     focus(service, settings, "firefox.desktop")
     assert streamer.images[-1] == b"jpeg of cat.png (fill)"
     assert lights.applied[-1][3].get("Case/Logo") == "#FF8800"
-    settings.set_boolean("auto-lcd", True)
-    settings.set_boolean("auto-lights", False)
+    settings.set("auto-lcd", True)
+    settings.set("auto-lights", False)
     service.on_changed("auto-lcd")
     service.on_changed("auto-lights")
     service.flush_lights()
@@ -634,10 +629,10 @@ def test_case_lights_are_not_resent_when_the_auto_colour_is_unchanged(auto):
     service, settings, _streamer, lights = auto
     set_auto(settings, True)
     focus(service, settings, "mystery.desktop")
-    settings.set_string("focused-app", "another-unknown.desktop")  # still the normal look
+    settings.set("focused-app", "another-unknown.desktop")  # still the normal look
     service.on_changed("focused-app")
     assert service.lights_update_pending is False
-    settings.set_string("focused-app", "firefox.desktop")  # now the colour changes
+    settings.set("focused-app", "firefox.desktop")  # now the colour changes
     service.on_changed("focused-app")
     assert service.lights_update_pending is True
 
@@ -678,7 +673,7 @@ def test_waking_up_turns_everything_back_on(with_ram):
     service.start()
     service.on_sleep()
     service.on_resume()
-    assert service._streamer.brightness[-1] == settings.get_int("lcd-brightness")
+    assert service._streamer.brightness[-1] == settings.get("lcd-brightness")
     assert service._lights.applied[-1][0] is True and ram.applied[-1][0] is True
 
 
@@ -703,9 +698,9 @@ def fake_fade(old, new, steps):
 
 @pytest.fixture
 def fading(settings):
-    settings.set_string("lcd-image", "/pics/cat.png")
+    settings.set("lcd-image", "/pics/cat.png")
     streamer = FakeStreamer()
-    service = Service(Store(settings), streamer, FakeLights(), FakePrepare(), fade=fake_fade)
+    service = Service(settings, streamer, FakeLights(), FakePrepare(), fade=fake_fade)
     service.start()
     service.finish_lcd_fade()
     streamer.images.clear()
@@ -715,7 +710,7 @@ def fading(settings):
 
 def test_a_new_picture_fades_in_frame_by_frame(fading):
     service, settings, streamer = fading
-    settings.set_string("lcd-image", "/pics/dog.png")
+    settings.set("lcd-image", "/pics/dog.png")
     service.on_changed("lcd-image")
     assert service.lcd_fading is True
     assert streamer.images == [b"fade 1"]  # the first frame goes out at once
@@ -736,10 +731,10 @@ def test_a_change_during_a_fade_starts_again_from_what_is_showing(fading):
         seen.append(old)
         yield new
 
-    settings.set_string("lcd-image", "/pics/dog.png")
+    settings.set("lcd-image", "/pics/dog.png")
     service.on_changed("lcd-image")  # now showing b"fade 1"
     service._fade = recording_fade
-    settings.set_string("lcd-image", "/pics/bird.png")
+    settings.set("lcd-image", "/pics/bird.png")
     service.on_changed("lcd-image")
     assert seen == [b"fade 1"]
     service.finish_lcd_fade()
@@ -748,7 +743,7 @@ def test_a_change_during_a_fade_starts_again_from_what_is_showing(fading):
 
 def test_removing_the_picture_fades_out_then_lets_the_logo_return(fading):
     service, settings, streamer = fading
-    settings.set_string("lcd-image", "")
+    settings.set("lcd-image", "")
     service.on_changed("lcd-image")
     service.finish_lcd_fade()
     assert streamer.images[-2] == b"black" and streamer.images[-1] is None
@@ -789,8 +784,8 @@ def test_our_own_settings_window_still_shows_the_normal_look(auto_idle):
 
 def test_the_owner_can_choose_the_idle_picture_and_colour(auto_idle):
     service, settings, streamer, lights = auto_idle
-    settings.set_string("auto-idle-image", "/pics/xbox.png")
-    settings.set_string("auto-idle-colour", "#00AA00")
+    settings.set("auto-idle-image", "/pics/xbox.png")
+    settings.set("auto-idle-colour", "#00AA00")
     service.on_changed("auto-idle-image")
     service.on_changed("auto-idle-colour")
     focus(service, settings, "")
@@ -842,14 +837,14 @@ def test_animation_stops_when_something_else_takes_the_lcd(animated):
 
 def test_animation_stops_with_auto_mode_or_auto_lcd_off(animated):
     service, settings, _streamer, _lights = animated
-    settings.set_boolean("auto-lcd", False)
+    settings.set("auto-lcd", False)
     service.on_changed("auto-lcd")
     assert service.lcd_animating is False
 
 
 def test_an_idle_colour_of_the_owners_keeps_the_animation(animated):
     service, settings, streamer, lights = animated
-    settings.set_string("auto-idle-colour", "#00AA00")
+    settings.set("auto-idle-colour", "#00AA00")
     service.on_changed("auto-idle-colour")
     service.flush_lights()
     assert lights.applied[-1][3].get("Case/Logo") == "#00AA00"
@@ -875,7 +870,7 @@ class Clocks:
 
     def make(self, settings, lights):
         return Service(
-            Store(settings),
+            settings,
             FakeStreamer(),
             lights,
             FakePrepare(),

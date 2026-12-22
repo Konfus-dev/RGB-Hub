@@ -253,14 +253,10 @@ from rgbhub.platforms.linux.ram import find_sticks
 print(" ".join(f"{a:02x}" for a in find_sticks()))
 ' "$snap/service")" || sticks=
 
-# Your Ubuntu settings, read with the schema of the version being installed.
+# Your Ubuntu settings.
 values=
-schema="$snap/frontends/gnome-shell/rgbhub@konfus-dev.github.io/schemas"
-if command -v glib-compile-schemas >/dev/null && command -v gsettings >/dev/null &&
-    as_owner mkdir "$tmp/schemas" && as_owner cp "$schema"/*.gschema.xml "$tmp/schemas/" &&
-    as_owner glib-compile-schemas "$tmp/schemas" &&
-    as_owner python3 -I "$snap/install/windows_settings.py" dump --schema-dir "$tmp/schemas" \
-        >"$tmp/values.json"; then
+if as_owner python3 -I "$snap/install/windows_settings.py" dump \
+    --settings "$owner_home/.config/rgbhub/settings.json" >"$tmp/values.json"; then
     values="$tmp/values.json"
 else
     echo "    NOTE: could not read the Ubuntu settings; Windows starts with the defaults."
