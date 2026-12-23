@@ -161,12 +161,17 @@ if (( known < 100 || rescan )); then
     # hardware scan. Do that scan once (only with the owner's say-so). The script
     # then switches the detectors off, and records this OpenRGB if the scan worked:
     # started without that list it would probe everything, RAM included, at every login.
-    systemctl --user stop openrgb-server.service 2>/dev/null || true
+    # Both are off meanwhile: the scan refuses while one of them runs.
+    systemctl --user stop rgbhub.service openrgb-server.service 2>/dev/null || true
     if ! bash "$src/install/openrgb-detector-scan.sh" "$orgb" $allow_scan; then
-        echo "ERROR: OpenRGB is not set up, so the case lights stay off (see above). To" >&2
-        echo "       try again, run this script again and type 'scan', or add" >&2
-        echo "       --allow-detector-scan. Without OpenRGB: sudo bash install/setup.sh" >&2
-        exit 1
+        if "$py" -m rgbhub.platforms.linux.openrgb --scan-is-no-use "$orgb"; then
+            echo "    Going on without the case lights."
+        else
+            echo "ERROR: OpenRGB is not set up, so the case lights stay off (see above). To" >&2
+            echo "       try again, run this script again and type 'scan', or add" >&2
+            echo "       --allow-detector-scan. Without OpenRGB: sudo bash install/setup.sh" >&2
+            exit 1
+        fi
     fi
 else
     "$py" -m rgbhub.platforms.linux.openrgb --record-program "$orgb"

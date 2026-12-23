@@ -22,7 +22,9 @@ the OpenRGB program it was made with:
 
 install/openrgb-detector-scan.sh, which does the one full scan, runs `--prepare-scan
 <config folder> <program>` before it and `--finish-scan` with what that printed and
-OpenRGB's exit code after it: only a scan that wrote its list is recorded.
+OpenRGB's exit code after it: only a scan that wrote its list is recorded. It holds
+the lock <config folder>/scan.lock all the while. Everything else here that writes to
+that folder or starts OpenRGB takes the lock too, and refuses while a scan has it.
 
 Konfusion starts the server with `--run`: writes the config (learning from
 ~/.config/OpenRGB too), makes the same check, and then becomes OpenRGB.
@@ -37,6 +39,8 @@ import sys
 from collections.abc import Iterable
 from pathlib import Path
 
+from rgbhub.core.filelock import LockTimeout, locked
+
 HOST = "127.0.0.1"
 PORT = 6742
 TIMEOUT_S = 2.0  # how long to wait for OpenRGB to answer a request
@@ -49,7 +53,14 @@ PROGRAM = "/usr/bin/openrgb"  # what `--run` starts
 CONFIG_FILE = "OpenRGB.json"
 PROGRAM_STAMP = "openrgb-program"
 BEFORE_SCAN = "OpenRGB.json.before-scan"
-TIMED_OUT = 124  # what `timeout` exits with
+NO_CASE_LIGHTS = "openrgb-no-case-lights"  # the program a scan found not to know them
+SCAN_LOCK = "scan"  # its lock file is scan.lock
+TIMED_OUT = (124, 137)  # what `timeout` exits with (137: it had to kill OpenRGB)
+CTRL_C = 130
+PROC = Path("/proc")
+SCAN_RUNS = (
+    "An OpenRGB scan is running, so nothing was changed or started. It takes up to 2 minutes."
+)
 
 # OpenRGB 0.9 has a few hundred detectors. A config naming fewer than this
 # has lost its list (never made, deleted, or rebuilt after it was corrupted),
@@ -151,6 +162,19 @@ def why_unsafe_to_start(
     Starting it in any other state would let it run detectors that are not
     switched off, which probes the RAM and jams its bus.
     """
+    reason = _list_unusable(folder, program, how)
+    if reason:
+        return reason
+    extra = sorted(name for name, on in _detectors(folder).items() if on and name not in DETECTORS)
+    if extra:
+        return f"OpenRGB's config in {folder} has other detectors on ({extra}). Not starting it."
+    return None
+
+
+def _list_unusable(folder: Path, program: str | None, how: str) -> str | None:
+    """The part of why_unsafe_to_start that write_config cannot put right."""
+    if scan_is_no_use(folder, program):
+        return NO_USE
     if not program_unchanged(folder, program):
         return (
             "OpenRGB has been updated since RGB Hub was set up (or set-up never finished). "
@@ -164,10 +188,65 @@ def why_unsafe_to_start(
             "is lost. Not starting it: it would probe all other hardware, RAM included. "
             f"{how}"
         )
-    extra = sorted(name for name, on in detectors.items() if on and name not in DETECTORS)
-    if extra:
-        return f"OpenRGB's config in {folder} has other detectors on ({extra}). Not starting it."
     return None
+
+
+NO_USE = (
+    "This OpenRGB does not know the case lights by the name RGB Hub uses "
+    f"({', '.join(DETECTORS)}), so they stay off. "
+    "Scanning again will not help: it takes a newer RGB Hub, or another OpenRGB."
+)
+
+
+def _no_use_note(program: str | None) -> str:
+    # With the names: a newer RGB Hub may look for others.
+    return f"{program_fingerprint(program)} {', '.join(DETECTORS)}\n"
+
+
+def scan_is_no_use(folder: Path, program: str | None = None) -> bool:
+    """Has a scan shown that this OpenRGB does not know the case lights?"""
+    try:
+        return (folder / NO_CASE_LIGHTS).read_text() == _no_use_note(program)
+    except OSError:
+        return False
+
+
+def _running() -> list[str]:
+    """Which of RGB Hub and OpenRGB run now."""
+    found = set()
+    for path in PROC.glob("[0-9]*/cmdline"):
+        try:
+            words = path.read_bytes().split(b"\0")
+        except OSError:
+            continue  # it has ended
+        if words[0].rpartition(b"/")[2] == b"openrgb":
+            found.add("OpenRGB")
+        elif words[1:3] == [b"-m", b"rgbhub"]:
+            found.add("RGB Hub")
+    return sorted(found)
+
+
+def why_no_scan(folder: Path, program: str) -> str | None:
+    """None if the full scan may be done now, else why not."""
+    if scan_is_no_use(folder, program):
+        return NO_USE
+    running = _running()
+    if running:
+        return (
+            f"Not scanning: {' and '.join(f'{name} is running' for name in running)}, and would "
+            "use the same hardware meanwhile.\n"
+            "Switch RGB Hub and OpenRGB server (case lights) off first, in Konfusion's Settings, "
+            "under Tools. Without Konfusion: systemctl --user stop rgbhub openrgb-server\n"
+            "(OpenRGB's own window has to be closed too.) Then run this again."
+        )
+    return None
+
+
+def _without_case_lights(config: dict) -> str:
+    config = copy.deepcopy(config)
+    for name in DETECTORS:
+        config["Detectors"]["detectors"].pop(name, None)
+    return json.dumps(config, indent=4, sort_keys=True)
 
 
 def prepare_scan(folder: Path, program: str) -> str:
@@ -178,12 +257,12 @@ def prepare_scan(folder: Path, program: str) -> str:
     that names them all. So the case lights' name is taken out: when it is back, OpenRGB
     has written its list. (A detector that is not named is on, as this one is to be.)"""
     config, saved = folder / CONFIG_FILE, folder / BEFORE_SCAN
-    write_config(folder, DETECTORS, [saved])  # `saved`: left by a scan that was ended
+    # `saved`: left by a scan that was ended. The other one: what the owner's own OpenRGB
+    # knows need not be probed.
+    seeds = [saved, Path.home() / ".config" / "OpenRGB" / CONFIG_FILE]
+    write_config(folder, DETECTORS, seeds)
     os.replace(config, saved)
-    data = _read(saved)
-    for name in DETECTORS:
-        del data["Detectors"]["detectors"][name]
-    config.write_text(json.dumps(data, indent=4, sort_keys=True))
+    config.write_text(_without_case_lights(_read(saved)))
     return program_fingerprint(program)
 
 
@@ -193,19 +272,28 @@ def finish_scan(folder: Path, program: str, before: str, status: int) -> str | N
     config and the record are as they were."""
     config, saved = folder / CONFIG_FILE, folder / BEFORE_SCAN
     known = _detectors(folder)
-    wrote = len(known) >= MIN_KNOWN_DETECTORS and all(name in known for name in DETECTORS)
-    if wrote and program_fingerprint(program) == before:
+    full = len(known) >= MIN_KNOWN_DETECTORS
+    wrote = full and all(name in known for name in DETECTORS)
+    # Nothing else writes it during a scan (see scan.lock), so a change is OpenRGB's.
+    renamed = full and not wrote and config.read_text() != _without_case_lights(_read(saved))
+    same_program = program_fingerprint(program) == before
+    if wrote and same_program:
         write_config(folder, DETECTORS, [saved])
         (folder / PROGRAM_STAMP).write_text(before + "\n")
         saved.unlink()
         return None
     os.replace(saved, config)
-    if wrote:
+    if renamed and same_program:
+        (folder / NO_CASE_LIGHTS).write_text(_no_use_note(program))
+        return f"{NO_USE}\nRestart the PC, because the RAM lights may be jammed now."
+    if wrote or renamed:
         why = "OpenRGB was updated during the scan"
     else:
         ended = f"ended with exit code {status}"
-        if status == TIMED_OUT:
+        if status in TIMED_OUT:
             ended = "was stopped after 2 minutes"
+        elif status == CTRL_C:
+            ended = "was stopped with Ctrl-C"
         why = f"OpenRGB {ended} without writing its complete list of detectors"
     return (
         f"The scan failed: {why}. Nothing was recorded, so the case lights stay off.\n"
@@ -229,8 +317,10 @@ def how_to_scan(folder: Path) -> str:
     return (
         "Only the case lights are missing until then; everything else works.\n"
         "It takes one full hardware scan, which can jam the RAM lights (and the RAM's "
-        "temperature sensors) until you restart the PC. When you are ready for that, run "
-        f"this in a terminal; it asks before it starts:\n{command}"
+        "temperature sensors) until you restart the PC. When you are ready for that, "
+        "switch RGB Hub and OpenRGB server (case lights) off in Konfusion's Settings, under "
+        "Tools, and on again after the restart. While they are off, run this in a terminal; "
+        f"it asks before it starts:\n{command}"
     )
 
 
@@ -241,7 +331,22 @@ def run() -> int:
     if not os.access(PROGRAM, os.X_OK):
         print(f"{PROGRAM} is not installed, so the case lights stay off", file=sys.stderr)
         return 1
-    write_config(folder, DETECTORS, [config / "OpenRGB" / CONFIG_FILE])
+    try:
+        # The lock goes when this becomes OpenRGB: a server that kept it would be in the way
+        # of the next start. A scan looks for a running OpenRGB after it has got the lock.
+        with locked(folder / SCAN_LOCK):
+            return _start_server(folder, [config / "OpenRGB" / CONFIG_FILE])
+    except LockTimeout:
+        print(SCAN_RUNS, file=sys.stderr)
+        return 1
+
+
+def _start_server(folder: Path, seeds: list[Path]) -> int:
+    unusable = _list_unusable(folder, PROGRAM, how_to_scan(folder))
+    if unusable:  # nothing is written for a start that is refused anyway
+        print(unusable, file=sys.stderr)
+        return 1
+    write_config(folder, DETECTORS, seeds)
     reason = why_unsafe_to_start(folder, PROGRAM, how_to_scan(folder))
     if reason:
         print(reason, file=sys.stderr)
@@ -252,19 +357,37 @@ def run() -> int:
     return 0  # only in tests
 
 
+def main(args: list[str]) -> int | str | None:
+    """What the process is to exit with."""
+    match args:
+        case ["--run"]:
+            return run()
+        # These are the scan's own, which holds the lock.
+        case ["--may-scan", folder, program]:
+            return why_no_scan(Path(folder), program)
+        case ["--prepare-scan", folder, program]:
+            reason = why_no_scan(Path(folder), program)  # again: the owner took a while to answer
+            if reason is None:
+                print(prepare_scan(Path(folder), program))
+            return reason
+        case ["--finish-scan", folder, program, before, status]:
+            return finish_scan(Path(folder), program, before, int(status))
+        case ["--scan-is-no-use", folder]:
+            return 0 if scan_is_no_use(Path(folder), PROGRAM) else 1
+    folder = Path(args[1] if args[0].startswith("--") else args[0])
+    try:
+        with locked(folder / SCAN_LOCK):
+            match args[0]:
+                case "--record-program":
+                    record_program(folder)
+                case "--check-program":
+                    return why_unsafe_to_start(folder)
+                case _:
+                    print(write_config(folder, DETECTORS, [Path(p) for p in args[1:]]))
+    except LockTimeout:
+        return SCAN_RUNS
+    return None
+
+
 if __name__ == "__main__":
-    if sys.argv[1] == "--run":
-        sys.exit(run())
-    elif sys.argv[1] == "--record-program":
-        record_program(Path(sys.argv[2]))
-    elif sys.argv[1] == "--prepare-scan":
-        print(prepare_scan(Path(sys.argv[2]), sys.argv[3]))
-    elif sys.argv[1] == "--finish-scan":
-        sys.exit(finish_scan(Path(sys.argv[2]), sys.argv[3], sys.argv[4], int(sys.argv[5])))
-    elif sys.argv[1] == "--check-program":
-        reason = why_unsafe_to_start(Path(sys.argv[2]))
-        if reason:
-            sys.exit(reason)
-    else:
-        known = write_config(Path(sys.argv[1]), DETECTORS, [Path(p) for p in sys.argv[2:]])
-        print(known)
+    sys.exit(main(sys.argv[1:]))

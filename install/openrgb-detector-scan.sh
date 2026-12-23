@@ -16,6 +16,9 @@
 # owner's say-so: typed at the prompt, or --yes (install-user.sh passes it
 # for --allow-detector-scan).
 #
+# It refuses while RGB Hub or OpenRGB runs, which would use the same hardware
+# meanwhile. It stops neither: that is for the owner (or install-user.sh).
+#
 # This is the only place in the project that runs OpenRGB without its
 # detector list. Nothing here runs as root.
 set -euo pipefail
@@ -50,6 +53,21 @@ if [[ "${2:-}" != --yes ]]; then
         echo "--allow-detector-scan to install-user.sh to agree in advance." >&2
         exit 1
     fi
+fi
+
+# One scan at a time, and no server is started and no list written meanwhile
+# (platforms/linux/openrgb.py takes the same lock). This shell holds it to the
+# end, and `timeout` as long as OpenRGB runs, should this shell be ended.
+mkdir -p "$folder"
+exec 9>>"$folder/scan.lock"
+if ! flock -w 3 9; then
+    echo "Another OpenRGB scan is running. Wait for it: it takes up to 2 minutes." >&2
+    exit 1
+fi
+settings=("$python" -m rgbhub.platforms.linux.openrgb)
+"${settings[@]}" --may-scan "$folder" "$openrgb"
+
+if [[ "${2:-}" != --yes ]]; then
     read -r -p "Type 'scan' to run it now, anything else to stop: " answer
     if [[ "$answer" != scan ]]; then
         echo "Stopped; nothing was scanned." >&2
@@ -58,9 +76,13 @@ if [[ "${2:-}" != --yes ]]; then
 fi
 
 # Only a scan that wrote its list is recorded, however it ended (see prepare_scan).
-settings=("$python" -m rgbhub.platforms.linux.openrgb)
+# Ctrl-C ends OpenRGB, and what follows still puts everything back. (Not every
+# `timeout` tells it from a scan that took too long.)
+ctrl_c=
+trap 'ctrl_c=130' INT
 before="$("${settings[@]}" --prepare-scan "$folder" "$openrgb")"
 status=0
-timeout 120 "$openrgb" --config "$folder" --noautoconnect --list-devices >/dev/null 2>&1 || status=$?
-"${settings[@]}" --finish-scan "$folder" "$openrgb" "$before" "$status"
+timeout --foreground -k 10 120 bash -c 'exec "$@" 9>&-' scan "$openrgb" --config "$folder" --noautoconnect --list-devices >/dev/null 2>&1 || status=$?
+"${settings[@]}" --finish-scan "$folder" "$openrgb" "$before" "${ctrl_c:-$status}"
 echo "Done: the case lights can be used. Restart the PC soon; the RAM lights may be jammed until then."
+echo "If you switched RGB Hub off for this, switch it on again after the restart."

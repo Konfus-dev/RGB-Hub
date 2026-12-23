@@ -804,6 +804,9 @@ def installed(tmp_path):
     shutil.copytree(
         REPO / "service/rgbhub", site / "rgbhub", ignore=shutil.ignore_patterns("__pycache__")
     )
+    (tmp_path / "proc").mkdir()  # for the PC's programs: RGB Hub may well be running here
+    module = site / "rgbhub/platforms/linux/openrgb.py"
+    module.write_text(module.read_text().replace('"/proc"', repr(str(tmp_path / "proc"))))
     (venv / "bin").mkdir()
     (venv / "bin/python").symlink_to(Path(sys.executable).resolve())
     (venv / "pyvenv.cfg").write_text(f"home = {Path(sys.executable).resolve().parent}\n")
@@ -895,6 +898,10 @@ def test_openrgb_run_does_checks_then_execs(tmp_path, monkeypatch, capsys):
     assert "only the case lights" in said.lower()
     assert "can jam the RAM lights" in said and "until you restart the PC" in said
 
+    assert "switch RGB Hub and OpenRGB server (case lights) off" in said
+    assert not (folder / "OpenRGB.json").exists()  # nothing is written for a refused start
+
+    openrgb.write_config(folder, openrgb.DETECTORS, [seed])
     openrgb.record_program(folder, str(program))
     openrgb.run()
     assert started == [
@@ -909,6 +916,17 @@ def test_openrgb_run_does_checks_then_execs(tmp_path, monkeypatch, capsys):
     detectors = json.loads((folder / "OpenRGB.json").read_text())["Detectors"]["detectors"]
     assert len(detectors) > 200 and [n for n, on in detectors.items() if on] == ["HP Omen 30L"]
 
+    # Other detectors on, as after a scan that was cut off: switched off, then started.
+    config = json.loads((folder / "OpenRGB.json").read_text())
+    config["Detectors"]["detectors"]["Detector 1"] = True
+    (folder / "OpenRGB.json").write_text(json.dumps(config))
+    started.clear()
+    openrgb.run()
+    assert len(started) == 1
+    assert json.loads((folder / "OpenRGB.json").read_text())["Detectors"]["detectors"] == detectors
+
     program.write_text("a newer one")
     started.clear()
+    (folder / "OpenRGB.json").write_text("as it is")
     assert openrgb.run() != 0 and started == []
+    assert (folder / "OpenRGB.json").read_text() == "as it is"
