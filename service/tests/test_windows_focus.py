@@ -109,7 +109,7 @@ def test_focus_watcher_read_raises_is_idle():
 def test_focus_watcher_ignores_own_window():
     current = [Foreground(r"C:\Games\Doom.exe", None, 100, "DOOM")]
     settings, runtime = watcher(lambda: current[0], own_pid=4242)
-    # The tray's menu (our own process) and the settings page in Edge's app window.
+    # A window of our own process, and one that says it is ours.
     current[0] = Foreground(r"C:\RGB-Hub\python\pythonw.exe", None, 4242, "")
     tick(runtime)
     assert settings.get("focused-app") == r"c:\games\doom.exe"

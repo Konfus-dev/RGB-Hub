@@ -151,6 +151,9 @@ example:
 }
 ```
 
+A picture is named by its full path, starting with `/`; any other text is
+ignored.
+
 With a mistake in the file the hub keeps the settings it had for as long as
 it runs, says so in its log, and does not write to the file until it is
 repaired. After a restart it has nothing to keep and shows the defaults; your
@@ -363,7 +366,7 @@ The code is meant to be easy to change and to extend to other systems.
 | `service/rgbhub/devices/` | One folder per device (`omen_pc/`, `iqunix_keyboard/`) with its protocol code and model facts: zone and effect names, hidden zones, colour correction. |
 | `service/rgbhub/platforms/` | One folder per system (`gnome/`, `batocera/`, `windows/`) that picks platform code and wires in that system's settings storage, timers and "what is in focus"; `linux/` holds what the two Linux ones share: `hidraw.py` (USB devices), `ram.py` (RAM writes), `openrgb.py` (case lights), `glib_runtime.py` (event loop). |
 | `service/rgbhub/updater/` | The self-updater. Standard library only. |
-| `frontends/` | What you see and touch, and what reports the app or game in focus: the GNOME Shell extension, the Batocera service switch and game hook, the settings web page and the Windows notes. A front end only reads and writes settings. |
+| `frontends/` | What you see and touch, and what reports the app or game in focus: the GNOME Shell extension, the Batocera service switch and game hook, the settings page that Konfusion shows (`web/`) and the Windows notes. A front end only reads and writes settings. |
 | `helper/` | The small helpers with full rights for RAM lights (desktop Linux, Windows). |
 | `install/`, `systemd/` | Set-up scripts and service definitions. |
 
@@ -373,7 +376,7 @@ lights work is `core/light_group.py`), whose `__init__.py` has `DEVICE_ID`
 and `build(platform)`. Then one line in `DEVICES` in
 `devices/__init__.py` and its id in `DEVICE_IDS` in
 `core/settings_schema.py`. Every system builds its devices from that list,
-and the settings windows build their tabs from what each device reports, so
+and the settings page builds its tabs from what each device reports, so
 nothing else changes. The one exception is EmuBox's Batocera menu, which
 has a fixed list and needs a one-line edit too.
 
@@ -387,6 +390,11 @@ and interfaces" in [docs/design.md](docs/design.md).
 
 **Adding a front end**: anything that can write the settings in
 `core/settings_schema.py` and read the `status` report is a front end.
+
+**Adding or changing a setting**: after editing `core/settings_schema.py` run
+`python service/tools/make_settings_schema.py`. It writes
+`frontends/web/settings-schema.json`, which Konfusion checks the settings page's
+changes against; a test fails while the two differ.
 
 On the GNOME desktop, first run `bash install/install-user.sh --dev`: the
 service then runs straight from your working copy (its `.venv`) and the
@@ -403,6 +411,9 @@ python3 -m venv --system-site-packages .venv
 .venv/bin/pip install -e 'service[dev,gnome]'
 .venv/bin/pytest service && .venv/bin/ruff check service
 ```
+
+With Node.js installed that also tests the settings page (on its own:
+`node --test service/tests/js/`).
 
 ## Troubleshooting
 

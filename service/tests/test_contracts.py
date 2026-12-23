@@ -230,7 +230,7 @@ def test_the_json_store_keeps_every_setting(tmp_path):
     from rgbhub.core.settings_schema import DEFAULTS, TABLE_VALUES
 
     path = tmp_path / "settings.json"
-    other = {bool: True, int: 7, str: "x"}
+    other = {bool: True, int: 7, str: "/x"}
     values = {
         key: {"OMEN-PC": other[TABLE_VALUES[key]]}
         if isinstance(default, dict)

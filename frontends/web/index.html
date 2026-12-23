@@ -1,8 +1,8 @@
 <!doctype html>
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <!--
-  The RGB Hub settings page, for systems without a settings window of their
-  own (Windows). Served by service/rgbhub/core/web.py on this computer only.
+  The RGB Hub settings page. Konfusion shows it in its window, on Ubuntu and on
+  Windows, and adds _kit/: its controls and look, and the way to reach it.
 -->
 <html lang="en">
 <head>
@@ -10,17 +10,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>RGB Hub</title>
-  <!-- The app icon (the same as on GNOME): Edge shows it on the window and in the taskbar. -->
   <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="_kit/kit.css">
   <link rel="stylesheet" href="style.css">
+  <script src="_kit/bridge-page.js" defer></script>
+  <script src="_kit/kit.js" defer></script>
+  <script src="app.js" defer></script>
 </head>
-<body>
-  <header>
-    <h1>RGB Hub</h1>
-    <nav id="tabs" role="tablist"></nav>
-  </header>
-  <main id="pages"></main>
-  <p id="offline" class="banner" hidden>Lost touch with RGB Hub. Is it still running?</p>
-  <script src="app.js"></script>
+<body class="kit-page">
+  <main id="page"></main>
 </body>
 </html>

@@ -220,7 +220,7 @@ class JsonSettings:
                 self._warn("unknown setting '%s' ignored (check the spelling)", key)
                 continue
             if not valid(key, value, self._defaults[key]):
-                self._warn("'%s' ignored: wrong kind of value", key)
+                self._warn("'%s' ignored: not a value it can have", key)
                 continue
             good[key] = value
         self._kept = {k: v for k, v in data.items() if k not in good and k not in VOLATILE}

@@ -33,7 +33,8 @@ example:
 }
 ```
 
-(In this file every `\` in a path is written twice.) With a mistake in it the
+(In this file every `\` in a path is written twice, and a picture needs its full
+path.) With a mistake in it the
 hub keeps the settings it had, says so in `hub.log`, and does not write to the
 file until it is repaired.
 
@@ -63,8 +64,7 @@ read from the program file, or from the logos of a Store app. With nothing
 in front, the LCD shows what is in `%APPDATA%\rgbhub\lcd\` if anything is
 there (one picture, an animated file, or JPEG frames; see the main README),
 otherwise your current wallpaper, otherwise a Windows logo. RGB Hub only
-reads the wallpaper; use Windows' own Slideshow setting to change it. The
-settings page does not count as an app.
+reads the wallpaper; use Windows' own Slideshow setting to change it.
 
 The LCD and lights go dark when the PC sleeps and come back when it wakes.
 

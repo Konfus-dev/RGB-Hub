@@ -156,7 +156,7 @@ Then two small edits:
   the two lists agree).
 
 Each device describes itself in the `status` report (`label`, `icon`, whether it has an LCD, what is connected),
-and the settings pages build their tabs from that, so no
+and the settings page builds its tabs from that, so no
 front end needs a change. The one exception is EmuBox's Batocera menu: it
 reads its list of devices only when Batocera starts, so it keeps a fixed list
 and needs a one-line edit too.
@@ -281,8 +281,8 @@ largest picture in it) or, for a Store app, from the logos its package
 names in its manifest (`icons.py`). With nothing in focus the LCD shows the
 LCD folder, else the wallpaper Windows is showing now, else a Windows logo
 (`wallpaper.py`). RGB-Hub only reads the wallpaper; with Windows' own
-Slideshow setting it changes by itself. The lock screen, Start and
-RGB-Hub's settings page do not count as an app in front.
+Slideshow setting it changes by itself. The lock screen and Start
+do not count as an app in front.
 
 ## Sleep
 
@@ -331,9 +331,31 @@ stored in a JSON file that holds only what differs from the defaults
 (`core/json_store.py`). The front end writes; the service watches. The
 `status` key goes the other way: the service reports as JSON what is
 connected, the last image error, and the lighting devices with their
-zones, effects and display names. It is kept in memory only; on GNOME, where
-the settings page is in another program, `core/status_file.py` copies it to
-`~/.local/state/rgbhub/status.json` (`{}` while the hub is not running).
+zones, effects and display names. It is kept in memory only; on GNOME and
+Windows, where the settings page is in another program, `core/status_file.py`
+copies it to `~/.local/state/rgbhub/status.json` or
+`%LOCALAPPDATA%\rgbhub\status.json` (`{}` while the hub is not running).
+
+**The settings page** (`frontends/web/`) is a few files that Konfusion shows in
+its window. The hub serves nothing. The page is built from Konfusion's own
+controls (`_kit/`) and can only ask Konfusion for this tool's settings, status
+and pictures. It shows what the hub reported last. While the hub is not running
+nothing can be changed, and it follows again by itself once the hub is back.
+Changes to a table setting are merged into the table as it is then, and there is
+one save of a setting at a time: what changes meanwhile goes out in the next one.
+
+Konfusion checks every change against `settings-schema.json`, which
+`service/tools/make_settings_schema.py` makes from `core/settings_schema.py`. The
+page cannot write `status`, `focused-app` or `default-look`; for the last it asks
+the hub, with `default-action`.
+
+**Pictures.** The page must not get the hub to open just any file. It can only
+save a full path that Konfusion knows: a picture it sent, which is in the
+`pictures` folder next to the settings, or one the settings name already (chosen
+before Konfusion, or written by hand; those keep working wherever they are). A
+text that is not a full path, such as `../x.png`, gets past that check, so the
+hub ignores it (`valid` in `core/settings_schema.py`), in the saved Default look
+too.
 
 Two programs write the settings file: the hub (the Default look, and clearing
 a request) and Konfusion, for its page. Both hold a lock on

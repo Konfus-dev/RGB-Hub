@@ -1,0 +1,110 @@
+{
+    "version": 1,
+    "keys": {
+        "device-enabled": {
+            "type": "table",
+            "of": "bool",
+            "default": {}
+        },
+        "device-brightness": {
+            "type": "table",
+            "of": "int",
+            "default": {},
+            "min": 0,
+            "max": 100
+        },
+        "device-modes": {
+            "type": "table",
+            "of": "str",
+            "default": {}
+        },
+        "zone-colours": {
+            "type": "table",
+            "of": "str",
+            "default": {}
+        },
+        "device-speeds": {
+            "type": "table",
+            "of": "int",
+            "default": {},
+            "min": 0,
+            "max": 100
+        },
+        "device-min-brightness": {
+            "type": "table",
+            "of": "int",
+            "default": {},
+            "min": 0,
+            "max": 100
+        },
+        "device-max-brightness": {
+            "type": "table",
+            "of": "int",
+            "default": {},
+            "min": 0,
+            "max": 100
+        },
+        "lcd-enabled": {
+            "type": "bool",
+            "default": true
+        },
+        "lcd-brightness": {
+            "type": "int",
+            "default": 80,
+            "min": 0,
+            "max": 100
+        },
+        "lcd-image": {
+            "type": "str",
+            "default": ""
+        },
+        "lcd-fit": {
+            "type": "str",
+            "default": "fill"
+        },
+        "lcd-recent-images": {
+            "type": "list",
+            "default": []
+        },
+        "auto-devices": {
+            "type": "table",
+            "of": "bool",
+            "default": {}
+        },
+        "auto-lights": {
+            "type": "bool",
+            "default": true
+        },
+        "auto-lcd": {
+            "type": "bool",
+            "default": true
+        },
+        "auto-idle-image": {
+            "type": "str",
+            "default": ""
+        },
+        "auto-idle-colour": {
+            "type": "str",
+            "default": ""
+        },
+        "focused-app": {
+            "type": "str",
+            "default": "",
+            "writable": false
+        },
+        "default-look": {
+            "type": "str",
+            "default": "{}",
+            "writable": false
+        },
+        "default-action": {
+            "type": "str",
+            "default": ""
+        },
+        "status": {
+            "type": "str",
+            "default": "{}",
+            "writable": false
+        }
+    }
+}

@@ -10,6 +10,7 @@ the lighting device inside it ("HP Omen 30L", "RAM", "IQUNIX MG65").
 """
 
 import json
+from pathlib import Path
 from typing import Any
 
 DEFAULTS: dict[str, bool | int | str | list | dict] = {
@@ -57,6 +58,25 @@ TABLE_VALUES: dict[str, type] = {
     "auto-devices": bool,
 }
 
+# Whole percentages, 0 to 100: these settings, or the entries of these tables.
+PERCENTAGES = (
+    "lcd-brightness",
+    "device-brightness",
+    "device-speeds",
+    "device-min-brightness",
+    "device-max-brightness",
+)
+
+# A settings page only reads these. The hub writes them, or what reports the app
+# in focus. (The Default look names a picture, which the hub opens: a page asks for
+# "save" and "load" with "default-action" instead of writing it.)
+READ_ONLY = ("default-look", "focused-app", "status")
+
+# Pictures the hub opens. Only a full path is one. Konfusion lets its page save a full
+# path only to a picture the page sent, or one that is saved already, but it does not
+# look at other texts; "../x.png" would be opened from wherever the hub runs.
+PICTURES = ("lcd-image", "auto-idle-image")
+
 # The hub's devices, in the order front ends show them. A front end lists
 # them even when one is not plugged in.
 DEVICE_IDS = ("OMEN-PC", "IQUNIX-KEYBOARD")
@@ -78,7 +98,7 @@ DEFAULT_KEYS = (
 
 
 def valid(key: str, value: Any, default: Any = None) -> bool:
-    """Is `value` the right kind of value for setting `key`? Looks inside
+    """Is `value` one that setting `key` can have? Looks inside
     lists and tables too. `default` stands in for the standard default where
     a platform has its own (of the same kind)."""
     default = DEFAULTS[key] if default is None else default
@@ -90,6 +110,8 @@ def valid(key: str, value: Any, default: Any = None) -> bool:
         return all(isinstance(k, str) and type(v) is kind for k, v in value.items())
     if isinstance(value, list):
         return all(isinstance(item, str) for item in value)
+    if key in PICTURES:
+        return not value or Path(value).is_absolute()
     return True
 
 
