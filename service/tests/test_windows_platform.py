@@ -19,11 +19,12 @@ import pytest
 from PIL import Image
 
 from rgbhub import __main__ as rgbhub_main
+from rgbhub.core.hub import Hub
 from rgbhub.core.interfaces import FakeHidBus, FakeRamBus, ManualRuntime
 from rgbhub.core.json_store import JsonSettings
 from rgbhub.core.thread_runtime import ThreadRuntime
 from rgbhub.platforms import windows
-from rgbhub.platforms.windows import launcher, session
+from rgbhub.platforms.windows import focus, launcher, session
 
 SERVICE = Path(__file__).resolve().parents[1]
 REPO = SERVICE.parent
@@ -720,6 +721,57 @@ def test_status_file_attached_on_windows(tmp_path, monkeypatch):
     _code, places, _device = run_platform(tmp_path, monkeypatch, act)
     assert [d["id"] for d in seen["devices"]] == ["OMEN-PC"]
     assert json.loads(places.status_file.read_text()) == {}
+
+
+def test_a_start_after_a_kill_clears_the_old_report_and_hears_changes(tmp_path, monkeypatch):
+    places = places_in(tmp_path)
+    for path in (places.settings_file, places.status_file):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    places.settings_file.write_text('{"lcd-brightness": 90}')
+    places.status_file.write_text('{"devices": [{"id": "OMEN-PC", "connected": true}]}')
+    during, make, devices = [], windows.Platform, []
+
+    def slow_set_up(*args, **kwargs):
+        during.append(json.loads(places.status_file.read_text()))
+        new = tmp_path / "new.json"
+        new.write_text('{"lcd-brightness": 33}')
+        new.replace(places.settings_file)
+        return make(*args, **kwargs)
+
+    class Device(RecordingDevice):
+        def attach(self, hub):
+            super().attach(hub)
+            devices.append(self)
+
+    def act(_session, _places):
+        wait_for(lambda: devices[0].hub.get("lcd-brightness") == 33, 10)
+
+    monkeypatch.setattr(windows, "Platform", slow_set_up)
+    monkeypatch.setitem(globals(), "RecordingDevice", Device)
+    run_platform(tmp_path, monkeypatch, act)
+    assert during == [{}]
+
+
+def test_auto_mode_leaves_the_normal_look_while_konfusion_is_in_front(tmp_path, monkeypatch):
+    places = places_in(tmp_path)
+    places.settings_file.parent.mkdir(parents=True)
+    places.settings_file.write_text('{"auto-devices": {"OMEN-PC": true}}')
+    doom = focus.Foreground(r"C:\Games\Doom.exe", None, 100, "DOOM")
+    window = focus.Foreground(r"C:\Python\pythonw.exe", None, 900, "Konfusion")
+    page = focus.Foreground(r"C:\Edge\msedge.exe", None, 901, "Konfusion - GitHub")
+    current, hubs = [doom], []
+    monkeypatch.setattr(focus, "foreground_app", lambda: current[0])
+    monkeypatch.setattr(windows, "Hub", lambda *a, **kw: hubs.append(Hub(*a, **kw)) or hubs[-1])
+
+    def act(_session, _places):
+        for app, normal in ((doom, False), (window, True), (doom, False), (page, False)):
+            current[0] = app
+            wait_for(lambda: (hubs[0].look is None) == normal, 10)  # noqa: B023
+            if not normal:
+                wait_for(lambda: hubs[0].get("focused-app") == app.exe.lower(), 10)  # noqa: B023
+                assert hubs[0].look is not None
+
+    run_platform(tmp_path, monkeypatch, act)
 
 
 def test_run_ends_with_the_session(tmp_path, monkeypatch):

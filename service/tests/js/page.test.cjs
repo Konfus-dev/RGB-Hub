@@ -6,7 +6,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const {test} = require('node:test');
+const nodeTest = require('node:test');
 const {fakeDocument} = require('./fake-dom.cjs');
 
 const WEB = path.join(__dirname, '..', '..', '..', 'frontends', 'web');
@@ -14,6 +14,9 @@ const APP = fs.readFileSync(path.join(WEB, 'app.js'), 'utf8');
 const KIT = fs.readFileSync(path.join(__dirname, 'konfusion-kit.cjs'), 'utf8');
 const SCHEMA = JSON.parse(fs.readFileSync(path.join(WEB, 'settings-schema.json'), 'utf8')).keys;
 const DEFAULTS = Object.fromEntries(Object.entries(SCHEMA).map(([key, s]) => [key, s.default]));
+
+// Each must end by itself, for whoever runs them.
+const test = (name, run) => nodeTest(name, {timeout: 10000}, run);
 
 const settle = async () => {
     for (let i = 0; i < 20; i++)
@@ -59,7 +62,7 @@ async function open({settings = {}, status = STATUS, tool = 'running', connect} 
         tool: {status: tool},
         hold: null, // a promise every save waits for
         refuse: null, // what every save is refused with
-        gone: [], // pictures whose file is gone
+        gone: [], // pictures Konfusion can't show
         save(change) {
             calls.push(change);
             return Promise.resolve(k.hold).then(() => {
@@ -161,8 +164,11 @@ test('test_page_disables_when_hub_offline', async () => {
     const lights = k.input('OMEN-PC', 'Front logo');
 
     const stops = [
-        ['RGB Hub is not running', () => k.live({status: {}})],
-        ['RGB Hub is not running', () => k.live({status: null})], // no file yet
+        ['RGB Hub is not running', () => k.live({tool: {status: 'stopped'}, status: {}})],
+        ['RGB Hub is not running', () => k.live({tool: null, status: null})],
+        // Konfusion has started it, but it has not looked for its devices yet.
+        ['RGB Hub is starting…', () => k.live({status: {}})],
+        ['RGB Hub is starting…', () => k.live({tool: {status: 'ok'}, status: null})], // no file yet
         // Ended the hard way: the report it left behind says nothing about now.
         ['RGB Hub is not running', () => k.live({tool: {status: 'failing'}})],
         ['RGB Hub is not running', () => k.live({tool: {status: 'off'}})],
@@ -195,7 +201,7 @@ test('test_a_change_that_waited_is_not_sent_once_the_hub_stopped', async () => {
     k.hold = new Promise(done => (go = done));
     await k.change(['OMEN-PC', 'Front logo'], '#111111');
     await k.change(['OMEN-PC', 'Front logo'], '#222222');
-    await k.live({status: {}});
+    await k.live({tool: {status: 'stopped'}, status: {}});
     go();
     await settle();
     assert.equal(k.saves().length, 1);
@@ -277,6 +283,100 @@ test('test_pictures_shown_freed_and_left_out_when_gone', async () => {
     assert.equal(k.calls.filter(call => call.blob === '/gone.png').length, 1);
 });
 
+test('test_pictures_that_come_back_are_shown_again', async () => {
+    const k = await open({settings: {'lcd-image': '/a.png', 'lcd-recent-images': ['/a.png', '/b.png', '/c.png']}});
+    const strip = () => k.document.querySelector('.picture-recent').children.length;
+    const asked = () => k.calls.filter(call => call.blob === '/late.png').length;
+    k.gone = ['/late.png'];
+    k.settings['lcd-recent-images'] = ['/late.png', '/a.png', '/b.png'];
+    await k.live();
+    assert.equal(strip(), 2);
+    k.gone = [];
+    const before = asked();
+    k.status.auto = {app: 'firefox.desktop', colour: ''};
+    await k.live(); // only the report changed
+    assert.equal(asked(), before);
+    k.settings['lcd-brightness'] = 11;
+    await k.live();
+    assert.equal(strip(), 3);
+
+    // The hub is back.
+    k.gone = ['/late2.png'];
+    k.settings['lcd-recent-images'] = ['/late2.png', '/a.png', '/b.png'];
+    await k.live();
+    assert.equal(strip(), 2);
+    k.gone = [];
+    await k.live({status: {}});
+    await k.live();
+    assert.equal(strip(), 3);
+});
+
+test('test_owner_is_told_when_the_chosen_picture_cannot_be_shown', async () => {
+    const k = await open({settings: {'lcd-image': '/a.png', 'lcd-recent-images': ['/a.png']}});
+    const told = () => k.panel('OMEN-PC').querySelectorAll('.banner')
+        .filter(el => !el.hidden && /image can’t be shown/.test(el.textContent)).length;
+    assert.equal(told(), 0);
+    k.gone = ['/big.png'];
+    k.settings['lcd-image'] = '/big.png';
+    await k.live();
+    assert.equal(told(), 1);
+    // Asked for once, and not again and again by the page's own updates.
+    const asked = () => k.calls.filter(call => call.blob === '/big.png').length;
+    assert.equal(asked(), 1);
+    k.status.auto = {app: 'firefox.desktop', colour: ''};
+    await k.live();
+    assert.equal(asked(), 1);
+    k.settings['lcd-brightness'] = 5;
+    await k.live();
+    assert.equal(asked(), 2);
+    k.settings['lcd-image'] = '';
+    await k.live();
+    assert.equal(told(), 0);
+    k.settings['lcd-image'] = '/big.png';
+    await k.live();
+    assert.equal(told(), 1);
+    k.gone = [];
+    k.settings['lcd-brightness'] = 12;
+    await k.live();
+    assert.equal(told(), 0);
+});
+
+test('test_focus_and_changes_stay_when_other_lights_come_and_go', async () => {
+    const k = await open();
+    const RAM = {name: 'ENE DRAM', label: 'RAM', modes: ['Static'], zones: ['Stick']};
+    k.tabs()[1].click();
+    const logo = k.input('OMEN-PC', 'Front logo');
+    logo.focus();
+    logo.value = '#0000aa'; // chosen in the dialog, not yet closed
+    const same = async words => {
+        await k.live();
+        assert.equal(k.input('OMEN-PC', 'Front logo'), logo, words);
+        assert.equal(k.document.activeElement, logo, words);
+        assert.equal(logo.value, '#0000aa', words);
+    };
+    await same('nothing new');
+    k.settings['lcd-brightness'] = 33;
+    k.status.auto = {app: 'firefox.desktop', colour: '#ff8000'};
+    await same('another setting and the app');
+    k.status.devices[0].lights = [CASE, RAM];
+    await same('RAM after it');
+    const stick = k.input('OMEN-PC', 'Stick');
+    assert.ok(stick);
+    k.status.devices[0].lights = [RAM, RAM, CASE]; // two sticks of one name, before it
+    await same('RAM before it');
+    assert.equal(k.input('OMEN-PC', 'Stick'), stick);
+    assert.deepEqual(k.panel('OMEN-PC').querySelectorAll('h2').map(el => el.textContent).slice(-3),
+        ['RAM', 'RAM', 'Case']);
+    k.status.devices[0].lights = [CASE, RAM];
+    await same('the other way round');
+    k.status.devices[0].lights = [CASE];
+    await same('RAM gone');
+    assert.equal(k.row('OMEN-PC', 'Stick'), undefined);
+    logo.say('change');
+    await settle();
+    assert.deepEqual(k.saves(), [{merge: 'zone-colours', entries: {'HP Omen 30L/Logo': '#0000AA'}}]);
+});
+
 test('test_tabs_rebuilt_only_when_devices_change', async () => {
     const k = await open();
     assert.deepEqual(k.tabs().map(t => t.textContent), ['Auto', 'OMEN-PC', 'IQUNIX-KEYBOARD']);
@@ -308,6 +408,12 @@ test('test_tabs_rebuilt_only_when_devices_change', async () => {
     assert.deepEqual(k.tabs().map(t => t.textContent), ['Auto', 'IQUNIX-KEYBOARD']);
     assert.equal(k.tabs()[0].getAttribute('aria-selected'), 'true');
     assert.equal(k.row('Auto', 'OMEN-PC'), undefined);
+});
+
+test('test_auto_mode_says_what_this_window_shows', async () => {
+    const k = await open();
+    assert.match(k.panel('Auto').textContent,
+        /Your normal settings show while this window has focus\./);
 });
 
 test('test_no_devices_and_a_hub_that_never_ran', async () => {
@@ -347,6 +453,90 @@ test('test_default_buttons_need_running_hub', async () => {
     assert.deepEqual(k.saves().at(-1), {set: {'default-action': 'load'}});
 });
 
+/** The page with a save on its way, one waiting, and then a click on Save or Load. */
+async function clickWhileSaving(title) {
+    const k = await open();
+    let go;
+    k.hold = new Promise(done => (go = done));
+    await k.change(['OMEN-PC', 'Brightness', 0], 10);
+    await k.change(['OMEN-PC', 'Brightness', 0], 20);
+    await k.change(['OMEN-PC', 'Front logo'], '#111111');
+    k.input('Auto', title).click();
+    await settle();
+    return {k, go};
+}
+
+for (const [title, action] of [['Save current look as Default', 'save'], ['Go back to the Default', 'load']]) {
+    test(`test_${action}_comes_after_every_change_made_before_it`, async () => {
+        const {k, go} = await clickWhileSaving(title);
+        assert.equal(k.saves().length, 2); // the third waits, and so does the request
+        go();
+        await settle();
+        assert.deepEqual(k.saves(), [
+            {set: {'lcd-brightness': 10}},
+            {merge: 'zone-colours', entries: {'HP Omen 30L/Logo': '#111111'}},
+            {set: {'lcd-brightness': 20}},
+            {set: {'default-action': action}},
+        ]);
+    });
+
+    test(`test_${action}_is_not_sent_when_a_change_before_it_failed`, async () => {
+        const {k, go} = await clickWhileSaving(title);
+        k.refuse = 'the disk is full';
+        go();
+        await settle();
+        assert.equal(k.saves().some(call => call.set?.['default-action']), false);
+        assert.match(k.row('Auto', title).textContent,
+            /A change made just before could not be saved/);
+        assert.equal(k.headline(), 'RGB Hub is running');
+        // The owner has been told: asking again works.
+        k.refuse = null;
+        k.input('Auto', title).click();
+        await settle();
+        assert.deepEqual(k.saves().at(-1), {set: {'default-action': action}});
+    });
+
+    test(`test_a_change_during_${action}_is_refused_in_words`, async () => {
+        const {k, go} = await clickWhileSaving(title);
+        const during = async () => {
+            assert.equal(k.headline(), 'RGB Hub is working on the Default look…');
+            assert.deepEqual(k.inputs().filter(el => !el.disabled && !el.hidden), []);
+            const before = k.saves().length;
+            // A slider still held, or a colour dialog still open.
+            await k.change(['OMEN-PC', 'Top fan'], '#222222');
+            assert.equal(k.saves().length, before);
+            assert.match(k.row('OMEN-PC', 'Top fan').textContent, /working on the Default look/);
+            assert.equal(k.input('OMEN-PC', 'Top fan').value, '#ffffff');
+        };
+        await during(); // while it waits for the changes before it
+        go();
+        await settle();
+        await during(); // while the hub works on it
+        k.settings['default-action'] = '';
+        await k.live();
+        assert.equal(k.headline(), 'RGB Hub is running');
+        await k.change(['OMEN-PC', 'Top fan'], '#222222');
+        assert.deepEqual(k.saves().at(-1),
+            {merge: 'zone-colours', entries: {'HP Omen 30L/Fan': '#222222'}});
+    });
+}
+
+test('test_an_old_failure_does_not_stop_save', async () => {
+    const k = await open();
+    k.refuse = 'the disk is full';
+    await k.change(['OMEN-PC', 'Brightness', 0], 10);
+    k.refuse = null;
+    k.input('Auto', 'Save current look as Default').click();
+    await settle();
+    assert.deepEqual(k.saves().at(-1), {set: {'default-action': 'save'}});
+});
+
+test('test_another_windows_request_holds_changes_back_too', async () => {
+    const k = await open({settings: {'default-action': 'load'}});
+    assert.equal(k.headline(), 'RGB Hub is working on the Default look…');
+    assert.deepEqual(k.inputs().filter(el => !el.disabled && !el.hidden), []);
+});
+
 test('test_rows_follow_the_effect', async () => {
     const k = await open({settings: {'device-modes': {'HP Omen 30L': 'Breathing'}}});
     const hidden = () => ['Speed', 'Brightest', 'Dimmest', 'All', 'Front logo']
@@ -375,7 +565,12 @@ test('test_strange_reports_and_values_do_no_harm', async () => {
         },
     });
     assert.deepEqual(k.tabs().map(t => t.textContent), ['Auto', 'OMEN-PC', markup, 'half']);
-    assert.equal(k.document.querySelectorAll('img').some(el => el.getAttribute('onerror')), false);
+    // Arrives as text: in the tab's name, the light's title, and the picture's name.
+    assert.ok(k.row(markup, markup)); // its zone
+    assert.ok(k.panel(markup).querySelectorAll('h2').some(el => el.textContent === markup));
+    assert.ok(k.document.querySelector('.picture').textContent.includes(`${markup}.png`));
+    assert.deepEqual(k.document.querySelectorAll('img').map(el => el.getAttribute('src'))
+        .filter(src => src === 'x'), []);
     assert.equal(k.input('OMEN-PC', 'Fit').value, '0');
     assert.equal(k.input('OMEN-PC', 'Effect').value, '0'); // Static, as the hub's own default
     assert.equal(k.input('OMEN-PC', 'Front logo').value, '#ffffff');

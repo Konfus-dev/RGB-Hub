@@ -17,6 +17,7 @@
     const RETRY_MS = 2000;
     const DEFAULT_COLOUR = '#ffffff';
     const DEFAULT_ACTION = 'default-action';
+    const NO_PICTURE = 'no such picture'; // Konfusion's words
     const FIT_VALUES = ['fill', 'fit'];
     const FIT_LABELS = ['Fill the screen (crop edges)', 'Show the whole image (black bars)'];
     // Shown until the hub has reported its devices once.
@@ -24,13 +25,16 @@
         {id: 'OMEN-PC', label: 'OMEN-PC', lcd: true, lights: [], problem: ''},
         {id: 'IQUNIX-KEYBOARD', label: 'IQUNIX-KEYBOARD', lcd: false, lights: [], problem: ''},
     ];
-    const NOT_RUNNING = ['idle', 'off', 'stopped', 'failing']; // Konfusion's words for the hub
+    // Konfusion's words for the hub.
+    const NOT_RUNNING = ['idle', 'off', 'stopped', 'failing'];
+    const STARTED = ['running', 'ok'];
 
     let settings = null; // every setting, as last read or saved
     let hub = null; // the hub's report; null while it is not running
     let devices = USUAL_DEVICES; // the last ones the hub reported
     let trouble = {state: 'busy', text: 'Connecting…'}; // why nothing can be changed now, or null
     let online = true; // Konfusion answers
+    let asked = null; // {row, done, sent}: the Default look request made here, until it is done
     let tabs = null;
 
     // --- what the hub reports --------------------------------------------------------------
@@ -94,7 +98,13 @@
 
     // --- settings ---------------------------------------------------------------------------
 
-    const ready = () => online && !trouble;
+    const running = () => online && !trouble;
+
+    /** The hub is saving or loading the Default look, asked for here or in another window. It
+     * reads or replaces every setting meanwhile, so none is changed until it is done. */
+    const working = () => Boolean(asked) || ['save', 'load'].includes(settings?.[DEFAULT_ACTION]);
+
+    const ready = () => running() && !working();
 
     /** One entry of a table setting (zone-colours, device-modes, ...). */
     function getEntry(key, name, fallback) {
@@ -102,12 +112,16 @@
     }
 
     const saves = new Map(); // setting -> {last: the end of its last save, next: the waiting one}
+    const unfinished = new Set(); // every save not answered yet, the waiting ones too
 
     /**
      * Save `changes` with `send`, one save of a setting at a time. What changes meanwhile goes out
      * together in the next one, so holding an arrow key on a slider never piles up saves.
      */
     function save(key, changes, send) {
+        // A slider still held or a colour dialog still open when the request was made.
+        if (key !== DEFAULT_ACTION && working())
+            return Promise.reject(new Error(headline().text));
         if (!saves.has(key))
             saves.set(key, {last: Promise.resolve(), next: null});
         const line = saves.get(key);
@@ -115,13 +129,14 @@
             const next = {changes: {}};
             next.done = line.last.then(async () => {
                 line.next = null;
-                if (!ready())
+                if (!running())
                     throw new Error(headline().text);
                 settings = await send(next.changes);
                 show();
             });
             line.next = next;
-            line.last = next.done.catch(() => {});
+            unfinished.add(next.done);
+            line.last = next.done.catch(() => {}).then(() => unfinished.delete(next.done));
         }
         Object.assign(line.next.changes, changes);
         return line.next.done;
@@ -134,6 +149,16 @@
      * moment behind never undoes another change. */
     const setEntries = (key, entries) =>
         save(key, entries, changes => konfusion.settings.merge(key, changes));
+
+    /** Ask the hub to save or load the Default look, after every change made before. */
+    async function askForDefault(action) {
+        // None is added meanwhile: `asked` is set.
+        const before = await Promise.allSettled([...unfinished]);
+        if (before.some(({status: how}) => how === 'rejected'))
+            throw new Error('A change made just before could not be saved, so nothing was done. ' +
+                'Check your settings and try again.');
+        await setSetting(DEFAULT_ACTION, action);
+    }
 
     // --- rows ---------------------------------------------------------------------------------
 
@@ -171,19 +196,26 @@
         group.add(plainRow(shows, 'lcd-enabled',
             {label: 'Screen on', hint: 'Off shows a black screen', control: 'switch'}));
 
-        const gone = new Set(); // pictures used before whose file is not there any more
+        // Pictures Konfusion has none for: the file is gone, can't be read or is too large.
+        // Left out of the ones used before, and asked for again by lookAgain.
+        const unseen = new Set();
+        const notShown = h('p', {class: 'banner banner-warn', role: 'status', hidden: true,
+            text: '⚠ The chosen image can’t be shown here: its file is missing, can’t be read or ' +
+                'is larger than 20 MB. Choose another one, or clear it.'});
         const picker = Kit.picturePicker({
             title: 'Image',
             accept: 'image/png,image/jpeg,image/gif,image/bmp,image/webp',
             getValue: () => settings['lcd-image'],
-            getRecent: () => settings['lcd-recent-images'].filter(path => !gone.has(path)),
+            getRecent: () => settings['lcd-recent-images'].filter(path => !unseen.has(path)),
             url: async path => {
+                if (unseen.has(path))
+                    throw new Error(NO_PICTURE);
                 try {
                     return URL.createObjectURL(await konfusion.files.blob(path));
                 } catch (error) {
-                    if (error.message === 'no such picture' && !gone.has(path)) {
-                        gone.add(path);
-                        picker.update();
+                    if (error.message === NO_PICTURE) {
+                        unseen.add(path);
+                        showPictures();
                     }
                     throw error;
                 }
@@ -194,7 +226,7 @@
                 if (file.size > MAX_PICTURE)
                     throw new Error('it is larger than 20 MB. Choose a smaller picture.');
                 const path = await konfusion.files.put(file);
-                gone.delete(path);
+                unseen.delete(path);
                 // Read again: another window may have added one.
                 const now = await konfusion.settings.get();
                 await setSetting('lcd-recent-images',
@@ -205,6 +237,26 @@
             onClear: () => setSetting('lcd-image', ''),
         });
         group.add(picker.el);
+        group.add(notShown);
+
+        function showPictures() {
+            picker.update();
+            notShown.hidden = !unseen.has(settings['lcd-image']);
+        }
+
+        /** The pictures that could not be shown may be there again. */
+        function lookAgain() {
+            for (const path of unseen) {
+                if (path !== settings['lcd-image'] && !settings['lcd-recent-images'].includes(path)) {
+                    unseen.delete(path);
+                    continue;
+                }
+                konfusion.files.blob(path).then(() => {
+                    if (unseen.delete(path))
+                        showPictures();
+                }, () => {});
+            }
+        }
 
         const fit = () => Math.max(0, FIT_VALUES.indexOf(settings['lcd-fit']));
         group.add(settingRow(shows, {label: 'Fit', control: 'choice', options: FIT_LABELS},
@@ -212,8 +264,14 @@
             label => setSetting('lcd-fit', FIT_VALUES[FIT_LABELS.indexOf(label)])));
         group.add(plainRow(shows, 'lcd-brightness', percent('Brightness')));
 
+        let last = ''; // the settings when lookAgain was last due; '' while the hub is away
         shows.push(() => {
-            picker.setDisabled(!ready()); // shows the pictures as well
+            const now = running() ? JSON.stringify(settings) : '';
+            if (now && now !== last)
+                lookAgain();
+            last = now;
+            picker.setDisabled(!ready());
+            showPictures();
             picker.el.classList.toggle('whole', fit() === 1);
         });
         return group.el;
@@ -274,7 +332,7 @@
     function devicePage(shows, {id, lcd}) {
         const warning = h('p', {class: 'banner banner-warn'});
         shows.push(() => {
-            const problem = ready() ? devices.find(device => device.id === id)?.problem : '';
+            const problem = running() ? devices.find(device => device.id === id)?.problem : '';
             warning.textContent = problem ? `⚠ ${problem}` : '';
             warning.hidden = !problem;
         });
@@ -290,7 +348,8 @@
     function autoPage(shows) {
         const group = Kit.group('Auto mode',
             'Match your devices to the app you are using. With nothing in focus, or an app ' +
-            'without an icon, they match the desktop: its wallpaper and colour.');
+            'without an icon, they match the desktop: its wallpaper and colour. Your normal ' +
+            'settings show while this window has focus.');
         const ids = devices.map(device => device.id);
         const follows = id => getEntry('auto-devices', id, false);
         // On while every device follows; flipping it sets them all.
@@ -306,7 +365,7 @@
         shows.push(() => {
             const app = text(hub?.auto?.app);
             const colour = text(hub?.auto?.colour);
-            now.el.hidden = !ready() || !ids.some(follows);
+            now.el.hidden = !running() || !ids.some(follows);
             now.setSubtitle(app ? app.replace(/\.desktop$/, '')
                 : colour ? 'Nothing in focus (desktop look)' : 'Your normal settings');
             swatch.hidden = !/^#[0-9a-f]{6}$/i.test(colour);
@@ -338,7 +397,6 @@
             'switched off), so whatever starts next shows it too. The keyboard keeps it by ' +
             'itself; the cooler screen keeps the last picture sent. With no Default saved: ' +
             'purple lights and Spike on the screen.');
-        let asked = null; // {row, done}: the request the hub is working on
 
         function requestRow({title, subtitle, label, action, done}) {
             const button = h('button', {class: 'btn', type: 'button', text: label});
@@ -348,7 +406,7 @@
                 row.setNote('Asking RGB Hub…');
                 show();
                 try {
-                    await setSetting(DEFAULT_ACTION, action);
+                    await askForDefault(action);
                     asked.sent = true;
                 } catch (error) {
                     asked = null;
@@ -367,14 +425,8 @@
             action: 'load', done: 'The Default is back'});
 
         shows.push(() => {
-            const waiting = settings[DEFAULT_ACTION] !== ''; // the hub clears it when it is done
-            if (asked?.sent && !waiting) {
-                asked.row.setNote(asked.done, 'saved');
-                asked = null;
-            }
-            const free = ready() && !asked && !waiting;
-            saveRow.setDisabled(!free);
-            loadRow.setDisabled(!free || !hub['has-default']);
+            saveRow.setDisabled(!ready());
+            loadRow.setDisabled(!ready() || !hub['has-default']);
             saveRow.setSubtitle(hub ? 'Each device’s own settings, as on its tab'
                 : 'Needs RGB Hub running');
         });
@@ -399,13 +451,35 @@
         return mine.el;
     }
 
-    /** A device's tab. Its lights come and go with their connection; the rest stays. */
+    /** Make `wanted` the children of `el`. The one with the focus is not touched: an element
+     * that is moved loses it. */
+    function arrange(el, wanted) {
+        for (const child of [...el.children]) {
+            if (!wanted.includes(child))
+                child.remove();
+        }
+        if (wanted.every((child, i) => el.children[i] === child))
+            return;
+        const focused = wanted.find(child => child.contains(document.activeElement)) ?? null;
+        const at = focused ? wanted.indexOf(focused) : wanted.length;
+        wanted.forEach((child, i) => {
+            if (i !== at)
+                el.insertBefore(child, i < at ? focused : null);
+        });
+    }
+
+    /** A device's tab. Its lights come and go with their connection, each by itself; the rest
+     * stays. */
     function deviceTab(device) {
         const {id, label, lcd, lights} = device;
-        const halves = [
-            part(`device/${id}`, [lcd], shows => devicePage(shows, device)),
-            part(`lights/${id}`, lights, shows => lights.map(light => lightGroup(shows, light))),
-        ];
+        const all = part(`lights/${id}`, [], () => []);
+        const names = lights.map(light => light.name);
+        arrange(all, lights.map((light, i) => {
+            const nth = names.slice(0, i).filter(name => name === light.name).length; // two RAM sticks
+            return part(`light/${JSON.stringify([id, light.name, nth])}`, light,
+                shows => [lightGroup(shows, light)]);
+        }));
+        const halves = [part(`device/${id}`, [lcd], shows => devicePage(shows, device)), all];
         return {id: `device/${id}`, label, page: part(`tab/${id}`, [], () => halves)};
     }
 
@@ -414,6 +488,8 @@
             return {state: 'off', text: 'Konfusion is not answering'};
         if (trouble)
             return trouble;
+        if (working())
+            return {state: 'busy', text: 'RGB Hub is working on the Default look…'};
         if (!devices.length)
             return {state: 'warn', text: 'RGB Hub found no devices'};
         const problems = devices.map(device => device.problem).filter(Boolean);
@@ -423,6 +499,11 @@
 
     /** Bring everything on the page up to date. */
     function show() {
+        // The hub clears the request when it is done.
+        if (asked?.sent && settings[DEFAULT_ACTION] === '') {
+            asked.row.setNote(asked.done, 'saved');
+            asked = null;
+        }
         status.set(headline());
         for (const {shows} of parts.values())
             shows.forEach(fn => fn());
@@ -437,6 +518,8 @@
             trouble = {state: 'fail', text: `Your settings can’t be read: ${settings_error}`};
         else if (!hub && status_error)
             trouble = {state: 'fail', text: `RGB Hub’s status can’t be read: ${status_error}`};
+        else if (!hub && STARTED.includes(tool?.status))
+            trouble = {state: 'busy', text: 'RGB Hub is starting…'}; // it has reported nothing yet
         else
             trouble = hub ? null : {state: 'off', text: 'RGB Hub is not running'};
 

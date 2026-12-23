@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Windows auto mode: the focused app, its icon and the wallpaper (the parts that run on Linux)."""
 
-import re
-from pathlib import Path
-
+import pytest
 from PIL import Image
 
 from rgbhub.core.interfaces import ManualRuntime
@@ -11,7 +9,6 @@ from rgbhub.platforms.windows import focus, icons, wallpaper
 from rgbhub.platforms.windows.focus import FocusWatcher, Foreground, app_id_for
 
 CALC_DIR = r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator_11.2409.0.0_x64__8wek"
-WEB_PAGE = Path(__file__).resolve().parents[2] / "frontends" / "web" / "index.html"
 CALC_FAMILY = "Microsoft.WindowsCalculator_8wekyb3d8bbwe"
 
 
@@ -109,24 +106,42 @@ def test_focus_watcher_read_raises_is_idle():
 def test_focus_watcher_ignores_own_window():
     current = [Foreground(r"C:\Games\Doom.exe", None, 100, "DOOM")]
     settings, runtime = watcher(lambda: current[0], own_pid=4242)
-    # A window of our own process, and one that says it is ours.
     current[0] = Foreground(r"C:\RGB-Hub\python\pythonw.exe", None, 4242, "")
     tick(runtime)
     assert settings.get("focused-app") == r"c:\games\doom.exe"
-    edge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
-    current[0] = Foreground(edge, None, 900, "RGB-Hub settings")
-    tick(runtime)
-    assert settings.get("focused-app") == r"c:\games\doom.exe"
 
 
-def test_focus_watcher_knows_the_settings_page_by_its_title():
-    title = re.search(r"<title>(.*)</title>", WEB_PAGE.read_text())[1]
+PYTHON = r"C:\Users\me\AppData\Local\Programs\Python"
+EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+
+
+@pytest.mark.parametrize("program", ["python.exe", "pythonw.exe", "PythonW.EXE"])
+def test_konfusions_window_is_told_apart_and_left_again(program):
     current = [Foreground(r"C:\Games\Doom.exe", None, 100, "DOOM")]
     settings, runtime = watcher(lambda: current[0])
-    edge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
-    current[0] = Foreground(edge, None, 900, title)
+    current[0] = Foreground(rf"{PYTHON}\{program}", None, 900, "Konfusion")
+    tick(runtime)
+    assert settings.get("focused-app") == focus.KONFUSION
+    current[0] = Foreground(r"C:\Games\Doom.exe", None, 100, "DOOM")
     tick(runtime)
     assert settings.get("focused-app") == r"c:\games\doom.exe"
+
+
+@pytest.mark.parametrize(
+    ("exe", "title"),
+    [
+        (EDGE, "Konfusion - GitHub"),
+        (EDGE, "Konfusion"),  # a page with that very name
+        (EDGE, "RGB Hub"),  # what the settings page was called in a browser
+        (rf"{PYTHON}\pythonw.exe", "Konfusion - GitHub"),
+        (rf"{PYTHON}\pythonw.exe", "konfusion"),
+        (rf"{PYTHON}\pythonw.exe", "RGB-Hub"),
+        (r"C:\Games\python.exe\game.exe", "Konfusion"),
+    ],
+)
+def test_other_windows_count_as_apps(exe, title):
+    settings, _runtime = watcher(lambda: Foreground(exe, None, 900, title))
+    assert settings.get("focused-app") == exe.lower()
 
 
 def test_focus_watcher_stop_cancels_the_poll():

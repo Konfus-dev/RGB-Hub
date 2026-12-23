@@ -59,8 +59,13 @@ FOCUS_REPORT_HINT = (
 SAVE_AGAIN_MS = 5000  # how often to retry settings that could not be saved
 
 # Auto mode leaves the normal look alone while one of these apps has focus.
-# GNOME shows its extensions' settings in them (once also this project's own).
-AUTO_IGNORED_APPS = ("org.gnome.Shell.Extensions.desktop", "org.gnome.Extensions.desktop")
+# Konfusion shows our settings page: its owner wants to see what they change. GNOME
+# shows its extensions' settings in the other two (once also this project's own).
+AUTO_IGNORED_APPS = (
+    "io.github.konfus_dev.Konfusion.desktop",
+    "org.gnome.Shell.Extensions.desktop",
+    "org.gnome.Extensions.desktop",
+)
 
 
 def default_settings_file() -> Path:
@@ -137,9 +142,13 @@ def main(argv: list[str] | None = None) -> int:
             error,
         )
         return 1
-    settings = JsonSettings(settings_file)
-
     runtime = GLibRuntime()
+    settings = JsonSettings(settings_file)
+    # Both before the devices are opened, which takes a while: what is saved meanwhile is
+    # heard once the loop runs, and the last run's report is gone.
+    stop_watching = runtime.watch_file(str(settings_file), settings.reload)
+    detach_status = status_file.attach(settings, default_status_file())
+
     theme = gnome_theme.DesktopTheme()
     looks = make_looks(theme, args.lcd_folder)
     platform = Platform(
@@ -159,9 +168,7 @@ def main(argv: list[str] | None = None) -> int:
         focus_report_wait_s=None if focus_file.exists() else FOCUS_REPORT_WAIT_S,
         focus_report_hint=FOCUS_REPORT_HINT,
     )
-    detach_status = status_file.attach(settings, default_status_file())
     stop_following = focus.watch(runtime, settings, focus_file)
-    stop_watching = runtime.watch_file(str(settings_file), settings.reload)
     runtime.every(SAVE_AGAIN_MS, lambda: hub.repeat(settings.save_pending))
     hub.start()
 

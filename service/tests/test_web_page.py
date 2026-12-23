@@ -3,6 +3,7 @@
 
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -101,17 +102,56 @@ def test_manifest_page_and_schema_paths_exist(platform):
     assert set(data["files"]["picture_keys"]) < set(schema()["keys"])
 
 
+def konfusions_kits():
+    """kit.js in a checkout of Konfusion's repo: $KONFUSION_TOOLSET if set; else the
+    folder beside this one; else, until that one has a kit, its worktrees there."""
+    named = os.environ.get("KONFUSION_TOOLSET")
+    main = Path(named) if named else REPO.parent / "OS-Configs-And-Tools"
+    others = [] if named else sorted(REPO.parent.glob("OS-Configs-And-Tools-*"))
+    for roots in ([main], others):
+        kits = [root / "Hub" / "konfusion" / "web" / "kit.js" for root in roots]
+        if kits := [kit for kit in kits if kit.is_file()]:
+            return kits
+    return []
+
+
+def kit_copy():
+    """(the commit it was copied at, the kit) of the copy the Node tests use."""
+    text = (JS / "konfusion-kit.cjs").read_text(encoding="utf-8")
+    first, _second, _third, kit = text.split("\n", 3)
+    return re.search(r"at ([0-9a-f]{7,40}) ", first)[1], kit
+
+
+def test_kit_copy_is_konfusions():
+    """The Node tests say nothing about the real page once the two differ."""
+    commit, copy = kit_copy()
+    kits = konfusions_kits()
+    if not kits:
+        pytest.skip(
+            "no Konfusion checkout with a kit.js found (set KONFUSION_TOOLSET to one): "
+            "the copy in service/tests/js/konfusion-kit.cjs was NOT compared"
+        )
+    assert any(kit.read_text(encoding="utf-8") == copy for kit in kits), (
+        f"service/tests/js/konfusion-kit.cjs (from {commit}) differs from "
+        f"{', '.join(map(str, kits))}: copy the kit again, below its first three lines"
+    )
+
+
 def test_node_tests_pass():
     node = shutil.which("node")
     if node is None:
         pytest.skip("no node on PATH: the page's JavaScript tests did NOT run")
     tests = sorted(JS.glob("*.test.cjs"))
-    done = subprocess.run(
-        [node, "--test", "--test-reporter=tap", *tests],
-        capture_output=True, encoding="utf-8", timeout=120,
-    )  # fmt: skip
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert int(re.search(r"^# pass (\d+)$", done.stdout, re.M)[1]) > 0
+    assert tests
+    for test in tests:
+        # Run as a program, not with `node --test`: that starts another process for each
+        # file, which would go on when this one is ended.
+        done = subprocess.run(
+            [node, "--max-old-space-size=512", "--test-reporter=tap", test],
+            capture_output=True, encoding="utf-8", timeout=60,
+        )  # fmt: skip
+        assert done.returncode == 0, (done.stdout + done.stderr)[-20000:]
+        assert int(re.search(r"^# pass (\d+)$", done.stdout, re.M)[1]) > 0
 
 
 # --- pictures the page names -------------------------------------------------------------

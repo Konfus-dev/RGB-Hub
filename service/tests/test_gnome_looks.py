@@ -38,3 +38,12 @@ def test_the_theme_name_is_read_afresh_each_time(monkeypatch):
 def test_the_settings_window_keeps_the_normal_look(tmp_path):
     looks = gnome.make_looks(SimpleNamespace(wallpaper=lambda: None), tmp_path)
     assert looks.is_ignored("org.gnome.Shell.Extensions.desktop")
+    assert looks.is_ignored("io.github.konfus_dev.Konfusion.desktop")
+    for other in (
+        "io.github.konfus_dev.Konfusion",
+        "io.github.konfus_dev.KonfusionTwo.desktop",
+        "Konfusion.desktop",
+        "firefox.desktop",  # also with a page titled "Konfusion - GitHub"
+        "",
+    ):
+        assert not looks.is_ignored(other), other

@@ -3,7 +3,7 @@
 
 The "status" setting lives in memory only (see json_store.py). Where the
 settings page runs outside the hub (Konfusion shows it), it reads this file
-instead: the same JSON object, or {} while the hub is not running.
+instead: the same JSON object, or {} while the hub is starting or not running.
 """
 
 import logging
@@ -18,7 +18,10 @@ log = logging.getLogger(__name__)
 
 def attach(settings: Settings, path: Path) -> Callable[[], None]:
     """Write "status" to `path` whenever it changes. Returns a function that
-    stops that and leaves {} there."""
+    stops that and leaves {} there.
+
+    {} is written at once as well. A hub that was killed left its last report,
+    and until this one has opened its devices that would pass for its own."""
     written: str | None = None
     failed = False
 
@@ -44,5 +47,6 @@ def attach(settings: Settings, path: Path) -> Callable[[], None]:
         settings.unsubscribe(on_change)
         write("{}")
 
+    write("{}")
     settings.subscribe(on_change)
     return detach

@@ -25,10 +25,18 @@ def test_status_file_written_on_change_only(tmp_path, monkeypatch):
     settings.set("status", '{"devices": []}')
     settings.set("status", '{"devices": []}')
     settings.set("lcd-brightness", 10)
-    assert len(writes) == 1 and json.loads(path.read_text()) == {"devices": []}
+    assert len(writes) == 2 and json.loads(path.read_text()) == {"devices": []}
     settings.set("status", '{"devices": [1]}')
     assert json.loads(path.read_text()) == {"devices": [1]}
     assert [p.name for p in path.parent.iterdir()] == ["status.json"]  # no leftovers
+
+
+def test_the_report_of_a_killed_hub_goes_at_once(tmp_path, monkeypatch):
+    path = tmp_path / "state" / "rgbhub" / "status.json"
+    path.parent.mkdir(parents=True)
+    path.write_text('{"devices": [1]}')
+    attached(tmp_path, monkeypatch)
+    assert json.loads(path.read_text()) == {}
 
 
 def test_status_cleared_on_stop(tmp_path, monkeypatch):
@@ -42,6 +50,9 @@ def test_status_cleared_on_stop(tmp_path, monkeypatch):
 
 def test_a_folder_that_cannot_be_written_is_logged_once(tmp_path, monkeypatch, caplog):
     settings, path, _writes, detach = attached(tmp_path, monkeypatch)
+    path.unlink()
+    path.parent.rmdir()
+    path.parent.parent.rmdir()
     path.parent.parent.write_text("a file where the folder belongs")
     settings.set("status", '{"devices": []}')
     settings.set("status", '{"devices": [1]}')

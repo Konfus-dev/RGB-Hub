@@ -243,7 +243,7 @@ class _Window:
             error = ctypes.get_last_error()
             if error != ERROR_CLASS_ALREADY_EXISTS:
                 raise ctypes.WinError(error)
-        # Not WS_VISIBLE: never shown. The title is RGB-Hub's own (focus.py ignores it).
+        # Not WS_VISIBLE: never shown. focus.py would skip it: it is of this process.
         hwnd = user32.CreateWindowExW(
             0, CLASS_NAME, "RGB-Hub", 0, 0, 0, 0, 0, None, None, instance, None
         )

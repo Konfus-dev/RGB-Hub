@@ -271,8 +271,9 @@ replaces every zone colour and the picture replaces the chosen LCD image
 until focus moves on. Apps with no usable icon get the idle look, as when
 nothing is in focus (on GNOME: the LCD folder, else the wallpaper, else the
 OS logo, with that picture's main colour; `auto-idle-image` and
-`auto-idle-colour` override it). GNOME's extension settings windows fall
-back to the normal settings.
+`auto-idle-colour` override it). While Konfusion's window, which shows the
+settings page, or GNOME's extension settings has focus, the normal settings
+show (`AUTO_IGNORED_APPS`), so that you see what you change.
 
 On Windows the app in front is checked twice a second (`platforms/windows/focus.py`)
 and its id is the program file's path, or the package family for a Store app.
@@ -282,7 +283,8 @@ names in its manifest (`icons.py`). With nothing in focus the LCD shows the
 LCD folder, else the wallpaper Windows is showing now, else a Windows logo
 (`wallpaper.py`). RGB-Hub only reads the wallpaper; with Windows' own
 Slideshow setting it changes by itself. The lock screen and Start
-do not count as an app in front.
+do not count as an app in front. While Konfusion's window is in front (that exact
+title, on a `python.exe` or `pythonw.exe`) the normal settings show, as on GNOME.
 
 ## Sleep
 
@@ -334,7 +336,8 @@ connected, the last image error, and the lighting devices with their
 zones, effects and display names. It is kept in memory only; on GNOME and
 Windows, where the settings page is in another program, `core/status_file.py`
 copies it to `~/.local/state/rgbhub/status.json` or
-`%LOCALAPPDATA%\rgbhub\status.json` (`{}` while the hub is not running).
+`%LOCALAPPDATA%\rgbhub\status.json` (`{}` while the hub is not running, and from
+its start until it has looked for its devices).
 
 **The settings page** (`frontends/web/`) is a few files that Konfusion shows in
 its window. The hub serves nothing. The page is built from Konfusion's own
@@ -343,6 +346,8 @@ and pictures. It shows what the hub reported last. While the hub is not running
 nothing can be changed, and it follows again by itself once the hub is back.
 Changes to a table setting are merged into the table as it is then, and there is
 one save of a setting at a time: what changes meanwhile goes out in the next one.
+Saving or loading the Default look waits for all of these, and is not asked for if
+one failed. From the click until the hub is done nothing else can be changed.
 
 Konfusion checks every change against `settings-schema.json`, which
 `service/tools/make_settings_schema.py` makes from `core/settings_schema.py`. The

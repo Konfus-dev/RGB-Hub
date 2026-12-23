@@ -8,9 +8,9 @@ folder is where icons.py finds the package's manifest and logos).
 
 Nothing in front that can be read (the desktop, the lock screen, an app
 running as administrator, which a normal program may not look into) reads as
-"" (nothing focused: the idle look). A window of RGB-Hub's own, or one
-whose title starts with "RGB-Hub" or "RGB Hub" (the settings page), leaves the
-previous value, so opening the settings does not change the lights.
+"" (nothing focused: the idle look). Konfusion's window, which shows our
+settings page, reads as KONFUSION: auto mode then leaves the normal look alone.
+A window of this process leaves the previous value.
 
 All Win32 calls are made when asked, never at import, so this module imports
 on Linux (for the tests).
@@ -25,8 +25,11 @@ from typing import Any, NamedTuple
 log = logging.getLogger(__name__)
 
 POLL_MS = 500
-# Our windows' titles: the settings page (frontends/web/index.html says "RGB Hub").
-OWN_TITLE_PREFIXES = ("RGB-Hub", "RGB Hub")
+# Konfusion is a Python program, so its window is told by that and its exact title
+# together: a browser may show a page called "Konfusion".
+KONFUSION = "io.github.konfus_dev.Konfusion"
+KONFUSION_TITLE = "Konfusion"
+PYTHON_EXES = {"python.exe", "pythonw.exe"}
 # The desktop and the taskbar: being "in front" there means no app is.
 NO_APP_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
 # Windows' own lock screen, Start menu, search and pop-ups. They are Store
@@ -50,6 +53,10 @@ class Foreground(NamedTuple):
     family: str | None
     pid: int = 0
     title: str = ""
+
+
+def is_konfusion(app: Foreground) -> bool:
+    return app.title == KONFUSION_TITLE and ntpath.basename(app.exe).lower() in PYTHON_EXES
 
 
 def app_id_for(exe_path: str, package_family: str | None) -> str:
@@ -82,9 +89,14 @@ class FocusWatcher:
         except Exception as error:  # never let one odd window stop the watching
             log.debug("Cannot read the window in front: %s", error)
             app = None
-        if app is not None and self._is_own(app):
+        if app is not None and app.pid == self._own_pid:
             return True
-        subject = app_id_for(app.exe, app.family) if app is not None else ""
+        if app is None:
+            subject = ""
+        elif is_konfusion(app):
+            subject = KONFUSION
+        else:
+            subject = app_id_for(app.exe, app.family)
         if self._settings.get("focused-app") != subject:
             self._settings.set("focused-app", subject)
         return True
@@ -93,9 +105,6 @@ class FocusWatcher:
         if self._handle is not None:
             self._runtime.cancel(self._handle)
             self._handle = None
-
-    def _is_own(self, app: Foreground) -> bool:
-        return app.pid == self._own_pid or app.title.startswith(OWN_TITLE_PREFIXES)
 
 
 def foreground_app(win=None) -> Foreground | None:

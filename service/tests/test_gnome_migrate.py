@@ -26,6 +26,7 @@ from rgbhub.platforms.gnome.gnome_migrate import (
     dconf_dump,
     migrate_once,
 )
+from rgbhub.platforms.linux.glib_runtime import GLibRuntime
 
 LOOK = '{"device-modes": {"RAM": "Breathing"}, "lcd-image": "/pics/it\'s \\"me\\".jpg"}'
 
@@ -446,6 +447,38 @@ def test_the_hub_starts_from_the_migrated_settings(started, monkeypatch, tmp_pat
     assert started[0].brightness == 90
     assert started[0].report["devices"] == []  # running: there is a report
     assert json.loads((tmp_path / "status.json").read_text()) == {}  # and none afterwards
+
+
+def test_a_start_after_a_kill_clears_the_old_report_and_hears_changes(
+    started, monkeypatch, tmp_path, file
+):
+    """The set-up takes seconds. Meanwhile the page must not take the last run's report
+    for this one's, and a setting changed by hand must count."""
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text('{"lcd-brightness": 90}')
+    status = tmp_path / "status.json"
+    status.write_text('{"devices": [{"id": "OMEN-PC", "connected": true}]}')
+    during = []
+
+    def build(_platform):
+        during.append(json.loads(status.read_text()))
+        new = tmp_path / "new.json"
+        new.write_text('{"lcd-brightness": 33}')
+        new.replace(file)
+        return []
+
+    class Runtime(GLibRuntime):
+        def run_until_stopped(self):
+            self.every(20, lambda: started[-1].get("lcd-brightness") != 33 or self.stop())
+            self.every(10000, lambda: self.stop() or False)
+            super().run_until_stopped()
+            started[-1].brightness = started[-1].get("lcd-brightness")
+
+    monkeypatch.setattr(gnome, "build_all", build)
+    monkeypatch.setattr(gnome, "GLibRuntime", Runtime)
+    assert gnome.main([]) == 0
+    assert during == [{}]
+    assert started[0].brightness == 33
 
 
 def test_the_hub_does_not_start_while_old_settings_cannot_be_read(

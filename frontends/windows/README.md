@@ -65,6 +65,7 @@ in front, the LCD shows what is in `%APPDATA%\rgbhub\lcd\` if anything is
 there (one picture, an animated file, or JPEG frames; see the main README),
 otherwise your current wallpaper, otherwise a Windows logo. RGB Hub only
 reads the wallpaper; use Windows' own Slideshow setting to change it.
+While Konfusion's window has focus, your normal settings show.
 
 The LCD and lights go dark when the PC sleeps and come back when it wakes.
 

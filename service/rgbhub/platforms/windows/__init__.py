@@ -52,7 +52,7 @@ from ...devices import build_all
 from ...updater import konfusion
 from ...updater.layouts.windows import WindowsLayout
 from . import icons, wallpaper
-from .focus import FocusWatcher
+from .focus import KONFUSION, FocusWatcher
 from .launcher import STOP_WITH_STDIN
 
 log = logging.getLogger(__name__)
@@ -363,6 +363,13 @@ def run(
             where = "" if once else " outside Konfusion"
             tell_konfusion(places, "problem", f"RGB Hub is already running{where}")
         return EXIT_QUIT
+    runtime = runtime or ThreadRuntime()
+    settings = JsonSettings(places.settings_file)
+    # Both before the devices are opened, which takes a while: what is saved meanwhile is
+    # heard once the loop runs, and the last run's report is gone.
+    stop_watching = runtime.watch_file(str(places.settings_file), settings.reload)
+    detach_status = status_file.attach(settings, places.status_file)
+
     if hid_bus is None:
         from .hid import HidapiBus
 
@@ -375,14 +382,10 @@ def run(
         ram_bus = TcpRamBus()
     if session_factory is None:
         from .session import SessionWatcher as session_factory
-    runtime = runtime or ThreadRuntime()
-
-    settings = JsonSettings(places.settings_file)
-    stop_watching = runtime.watch_file(str(places.settings_file), settings.reload)
-    detach_status = status_file.attach(settings, places.status_file)
 
     looks = Looks(
         icons.load_app_icon,
+        ignore=(KONFUSION,),  # our settings page: its owner wants to see what they change
         load_idle=lambda: idle_picture(places.lcd_folder),
         compose_idle=cover_lcd,  # wallpapers suit a full screen
     )

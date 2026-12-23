@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// A DOM with just what the page and Konfusion's kit use (as in Konfusion's own tests).
+// A DOM with just what the page and Konfusion's kit use (from Konfusion's own tests).
 "use strict";
 
 class FakeElement extends EventTarget {
@@ -9,6 +9,12 @@ class FakeElement extends EventTarget {
       attributes: {}, dataset: {}, style: {}, hidden: false, disabled: false, checked: false,
       className: "", value: "", tabIndex: 0, scrollTop: 0, clientHeight: 0, scrollHeight: 0, src: "" });
     this.own = "";
+    // Not listed when an element is printed: a failed assert.equal of two elements prints both,
+    // and through these that is the whole page each time, with a line by line comparison that
+    // takes gigabytes.
+    for (const name of ["ownerDocument", "parent", "children"]) {
+      Object.defineProperty(this, name, { enumerable: false });
+    }
   }
 
   get textContent() { return this.own + this.children.map((c) => c.textContent).join(""); }
@@ -32,8 +38,15 @@ class FakeElement extends EventTarget {
   append(...nodes) {
     for (const n of nodes) { n.remove(); n.parent = this; this.children.push(n); }
   }
+  insertBefore(node, next) {
+    node.remove();
+    node.parent = this;
+    this.children.splice(next ? this.children.indexOf(next) : this.children.length, 0, node);
+  }
   remove() {
     if (!this.parent) return;
+    // As in a browser: what is taken out of the page, or moved in it, loses the focus.
+    if (this.contains(this.ownerDocument.activeElement)) this.ownerDocument.activeElement = null;
     this.parent.children = this.parent.children.filter((c) => c !== this);
     this.parent = null;
   }
