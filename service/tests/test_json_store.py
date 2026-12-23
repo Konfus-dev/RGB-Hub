@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -238,6 +239,22 @@ def open_elsewhere(monkeypatch, times):
     monkeypatch.setattr(json_store.os, "replace", refused)
     monkeypatch.setattr(json_store, "_sleep", waits.append)
     return tries, waits
+
+
+def refuse_the_clearing_write(monkeypatch, file):
+    """The first write that would clear "default-action" fails: a program has the file open."""
+    replace, refused = os.replace, []
+
+    def once(source, target):
+        clears = Path(target) == file and "default-action" not in Path(source).read_text()
+        if clears and "default-action" in file.read_text() and len(refused) < 4:
+            refused.append(target)  # four tries are one write
+            raise PermissionError(13, "Access is denied")
+        replace(source, target)
+
+    monkeypatch.setattr(json_store.os, "replace", once)
+    monkeypatch.setattr(json_store, "_sleep", lambda _s: None)
+    return refused
 
 
 def test_write_waits_for_a_reader_to_finish(tmp_path, monkeypatch):

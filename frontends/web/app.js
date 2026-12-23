@@ -17,6 +17,9 @@
     const RETRY_MS = 2000;
     const DEFAULT_COLOUR = '#ffffff';
     const DEFAULT_ACTION = 'default-action';
+    const DONE = {save: 'Saved as the Default', load: 'The Default is back'};
+    const ANSWER_MS = 15000; // for the hub: it needs a second, or about 5 if a write failed
+    const NOTICE_MS = 3000; // it has read the settings again by then
     const NO_PICTURE = 'no such picture'; // Konfusion's words
     const FIT_VALUES = ['fill', 'fit'];
     const FIT_LABELS = ['Fill the screen (crop edges)', 'Show the whole image (black bars)'];
@@ -34,7 +37,9 @@
     let devices = USUAL_DEVICES; // the last ones the hub reported
     let trouble = {state: 'busy', text: 'Connecting…'}; // why nothing can be changed now, or null
     let online = true; // Konfusion answers
-    let asked = null; // {row, done, sent}: the Default look request made here, until it is done
+    let asked = null; // {action, sent}: the Default look request made here, until it is done
+    let late = null; // the last one given up, see giveUp
+    let limit = null; // the timer until giveUp
     let tabs = null;
 
     // --- what the hub reports --------------------------------------------------------------
@@ -100,9 +105,13 @@
 
     const running = () => online && !trouble;
 
-    /** The hub is saving or loading the Default look, asked for here or in another window. It
-     * reads or replaces every setting meanwhile, so none is changed until it is done. */
-    const working = () => Boolean(asked) || ['save', 'load'].includes(settings?.[DEFAULT_ACTION]);
+    /** What the hub is asked to do with the Default look, here or in another window, or ''. */
+    const request = () =>
+        (['save', 'load'].includes(settings?.[DEFAULT_ACTION]) ? settings[DEFAULT_ACTION] : '');
+
+    /** The hub is saving or loading the Default look. It reads or replaces every setting
+     * meanwhile, so none is changed until it is done, or has taken too long. */
+    const working = () => Boolean(asked || (request() && !late?.open));
 
     const ready = () => running() && !working();
 
@@ -131,7 +140,7 @@
                 line.next = null;
                 if (!running())
                     throw new Error(headline().text);
-                settings = await send(next.changes);
+                take(await send(next.changes), key);
                 show();
             });
             line.next = next;
@@ -158,6 +167,101 @@
             throw new Error('A change made just before could not be saved, so nothing was done. ' +
                 'Check your settings and try again.');
         await setSetting(DEFAULT_ACTION, action);
+    }
+
+    const defaultRows = {}; // 'save' and 'load' -> its row on the Auto tab
+    const say = (action, words, kind) => defaultRows[action]?.setNote(words, kind);
+
+    function defaultLook(all) {
+        try {
+            return Object.entries(JSON.parse(all['default-look']) ?? {});
+        } catch {
+            return [];
+        }
+    }
+
+    const same = (a, b) => {
+        const plain = value => JSON.stringify(value && typeof value === 'object' &&
+            !Array.isArray(value) ? Object.entries(value).sort() : value);
+        return plain(a) === plain(b);
+    };
+
+    /** `fresh` are the settings now; `saved`, the one this page has just changed. A request that
+     * was given up may still be carried out: then the owner is told. */
+    function take(fresh, saved = '') {
+        if (late && settings) {
+            const changed = key => key !== saved && !same(fresh[key], settings[key]);
+            const saw = late.action === 'save' ? changed('default-look')
+                : defaultLook(fresh).some(([key, value]) => changed(key) && same(fresh[key], value));
+            if (saw) {
+                late.told = true;
+                say(late.action, late.action === 'save'
+                    ? 'RGB Hub saved the Default after all. It may lack the changes you made since.'
+                    : 'RGB Hub loaded the Default after all. Check the changes you made since.',
+                'error');
+            }
+        }
+        settings = fresh;
+    }
+
+    /**
+     * The hub has not finished a request in time, so the page is unlocked. The request is taken
+     * back first: done later, it would replace what the owner changes from now on.
+     */
+    async function giveUp() {
+        limit = null;
+        const action = request();
+        asked = null;
+        // open: still asked for in the settings. resting: too early for a new request, which the
+        // hub could take for this one. told: the owner knows how it ended.
+        const mine = late = {action, open: true, resting: true, told: false};
+        const look = defaultLook(settings);
+        if (look.length && look.every(([key, value]) => same(settings[key], value))) {
+            mine.told = true; // it is done, and only the hub's note of that is missing
+            say(action, DONE[action], 'saved');
+        } else {
+            say(action, 'RGB Hub didn’t answer. Taking the request back…', 'error');
+        }
+        show();
+        let words = 'RGB Hub didn’t answer, so the request was taken back. You can try again.';
+        try {
+            await setSetting(DEFAULT_ACTION, '');
+        } catch (error) {
+            mine.stuck = true;
+            words = `RGB Hub didn’t answer, and the request could not be taken back (${error.message}). ` +
+                'It may still be done, and replace or leave out what you change now.';
+        }
+        if (late === mine && !mine.told)
+            say(action, words, 'error');
+        setTimeout(() => {
+            mine.resting = false;
+            show();
+        }, NOTICE_MS);
+    }
+
+    /** Notice what became of a request, and how long it takes. */
+    function followRequest() {
+        if (!request()) {
+            if (asked?.sent) {
+                say(asked.action, DONE[asked.action], 'saved');
+                asked = null;
+            }
+            if (late?.open) {
+                late.open = false;
+                if (late.stuck && !late.told) {
+                    late.told = true;
+                    say(late.action, 'RGB Hub is done with it after all. Check your latest changes.',
+                        'error');
+                }
+            }
+        }
+        const due = running() && request() && !late?.open;
+        if (due && !limit) {
+            limit = setTimeout(giveUp, ANSWER_MS);
+        } else if (!due && limit) {
+            clearTimeout(limit);
+            limit = null;
+        }
     }
 
     // --- rows ---------------------------------------------------------------------------------
@@ -398,35 +502,38 @@
             'itself; the cooler screen keeps the last picture sent. With no Default saved: ' +
             'purple lights and Spike on the screen.');
 
-        function requestRow({title, subtitle, label, action, done}) {
+        function requestRow({title, subtitle, label, action}) {
             const button = h('button', {class: 'btn', type: 'button', text: label});
             const row = Kit.row({title, subtitle, controls: [button]});
             button.addEventListener('click', async () => {
-                asked = {row, done, sent: false};
-                row.setNote('Asking RGB Hub…');
+                const mine = asked = {action, sent: false};
+                late = null;
+                say(action, 'Asking RGB Hub…');
                 show();
                 try {
                     await askForDefault(action);
-                    asked.sent = true;
+                    mine.sent = true;
                 } catch (error) {
                     asked = null;
-                    row.setNote(error.message, 'error');
+                    say(action, error.message, 'error');
                     show();
                 }
             });
             group.add(row.el);
+            defaultRows[action] = row;
             return row;
         }
 
         const saveRow = requestRow({title: 'Save current look as Default', label: 'Save',
-            action: 'save', done: 'Saved as the Default'});
+            action: 'save'});
         const loadRow = requestRow({title: 'Go back to the Default', label: 'Load',
             subtitle: 'Makes the Default each device’s own settings again',
-            action: 'load', done: 'The Default is back'});
+            action: 'load'});
 
         shows.push(() => {
-            saveRow.setDisabled(!ready());
-            loadRow.setDisabled(!ready() || !hub['has-default']);
+            const free = ready() && !late?.resting;
+            saveRow.setDisabled(!free);
+            loadRow.setDisabled(!free || !hub['has-default']);
             saveRow.setSubtitle(hub ? 'Each device’s own settings, as on its tab'
                 : 'Needs RGB Hub running');
         });
@@ -490,6 +597,8 @@
             return trouble;
         if (working())
             return {state: 'busy', text: 'RGB Hub is working on the Default look…'};
+        if (late && !late.told)
+            return {state: 'warn', text: 'RGB Hub didn’t answer. See Default look on the Auto tab.'};
         if (!devices.length)
             return {state: 'warn', text: 'RGB Hub found no devices'};
         const problems = devices.map(device => device.problem).filter(Boolean);
@@ -499,21 +608,20 @@
 
     /** Bring everything on the page up to date. */
     function show() {
-        // The hub clears the request when it is done.
-        if (asked?.sent && settings[DEFAULT_ACTION] === '') {
-            asked.row.setNote(asked.done, 'saved');
-            asked = null;
-        }
+        followRequest();
         status.set(headline());
         for (const {shows} of parts.values())
             shows.forEach(fn => fn());
     }
 
     function onLive({tool, settings: fresh, settings_error, status: report, status_error}) {
-        settings = fresh ?? settings;
         hub = !NOT_RUNNING.includes(tool?.status) && Array.isArray(report?.devices) ? report : null;
         if (hub)
             devices = readDevices(hub);
+        else
+            late = null; // it carries out what is still asked for when it starts
+        if (fresh)
+            take(fresh);
         if (!fresh)
             trouble = {state: 'fail', text: `Your settings can’t be read: ${settings_error}`};
         else if (!hub && status_error)

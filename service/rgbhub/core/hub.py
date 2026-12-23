@@ -192,6 +192,7 @@ class Hub:
             self._each(device.stop)
         # Tell the front end nobody is driving the hardware now.
         self._settings.set("status", "{}")
+        self._settings.save_pending()  # else a request done already is done again next time
 
     @staticmethod
     def _each(call: Callable[[], None]) -> None:
@@ -361,11 +362,13 @@ class Hub:
     # --- housekeeping --------------------------------------------------------
 
     def tick_slow(self) -> None:
-        """Every few seconds: reconnect whatever went away, refresh status."""
+        """Every few seconds: reconnect whatever went away, refresh status, and
+        save what could not be saved (Konfusion's page waits for "default-action")."""
         self._notice_missed_wake()
         for device in self.devices:
             self._each(device.tick_slow)
         self.publish_status()
+        self._settings.save_pending()
 
     def _followed_app(self) -> str:
         """The app whose look is showing; empty for the idle look or none."""

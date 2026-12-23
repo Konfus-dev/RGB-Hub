@@ -17,8 +17,10 @@ from pathlib import Path
 
 import pytest
 from PIL import Image
+from test_json_store import refuse_the_clearing_write
 
 from rgbhub import __main__ as rgbhub_main
+from rgbhub.core import constants
 from rgbhub.core.hub import Hub
 from rgbhub.core.interfaces import FakeHidBus, FakeRamBus, ManualRuntime
 from rgbhub.core.json_store import JsonSettings
@@ -750,6 +752,25 @@ def test_a_start_after_a_kill_clears_the_old_report_and_hears_changes(tmp_path, 
     monkeypatch.setitem(globals(), "RecordingDevice", Device)
     run_platform(tmp_path, monkeypatch, act)
     assert during == [{}]
+
+
+def test_a_request_that_could_not_be_cleared_is_cleared_at_the_next_tick(tmp_path, monkeypatch):
+    """Konfusion's page keeps everything locked until then."""
+    file = places_in(tmp_path).settings_file
+    file.parent.mkdir(parents=True)
+    file.write_text('{"lcd-brightness": 90}')
+    monkeypatch.setattr(constants, "RECONNECT_INTERVAL_S", 0.2)
+    refused = refuse_the_clearing_write(monkeypatch, file)
+
+    def act(_session, _places):
+        new = tmp_path / "new.json"
+        # Nothing else to write: a change of the file would be read, and so saved, at once.
+        new.write_text('{"lcd-brightness": 90, "default-action": "load"}')
+        new.rename(file)
+        wait_for(lambda: len(refused) == 4, 10)
+        wait_for(lambda: "default-action" not in json.loads(file.read_text()), 5)
+
+    run_platform(tmp_path, monkeypatch, act)
 
 
 def test_auto_mode_leaves_the_normal_look_while_konfusion_is_in_front(tmp_path, monkeypatch):

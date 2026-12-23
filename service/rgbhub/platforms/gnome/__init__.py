@@ -56,8 +56,6 @@ FOCUS_REPORT_HINT = (
     f"{EXTENSION_UUID}, or run install/install-user.sh again, then log out and back in."
 )
 
-SAVE_AGAIN_MS = 5000  # how often to retry settings that could not be saved
-
 # Auto mode leaves the normal look alone while one of these apps has focus.
 # Konfusion shows our settings page: its owner wants to see what they change. GNOME
 # shows its extensions' settings in the other two (once also this project's own).
@@ -169,7 +167,6 @@ def main(argv: list[str] | None = None) -> int:
         focus_report_hint=FOCUS_REPORT_HINT,
     )
     stop_following = focus.watch(runtime, settings, focus_file)
-    runtime.every(SAVE_AGAIN_MS, lambda: hub.repeat(settings.save_pending))
     hub.start()
 
     theme.on_change(hub.look_again)
@@ -183,5 +180,4 @@ def main(argv: list[str] | None = None) -> int:
     stop_watching()
     hub.stop()  # leaves the Default look on every device
     detach_status()
-    settings.save_pending()
     return 0

@@ -92,6 +92,9 @@ class Settings(Protocol):
 
     def set(self, key: str, value: Any) -> None: ...
 
+    def save_pending(self) -> None:
+        """Try again to store what could not be stored. The hub calls it now and then."""
+
     def subscribe(self, callback: Callable[[str], None]) -> None:
         """Call `callback(key)` whenever a setting changes, whoever changed it."""
 

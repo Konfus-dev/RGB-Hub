@@ -12,6 +12,7 @@ import subprocess
 from types import SimpleNamespace
 
 import pytest
+from test_json_store import refuse_the_clearing_write
 
 from rgbhub.core.interfaces import ManualRuntime
 from rgbhub.core.json_store import JsonSettings
@@ -479,6 +480,36 @@ def test_a_start_after_a_kill_clears_the_old_report_and_hears_changes(
     assert gnome.main([]) == 0
     assert during == [{}]
     assert started[0].brightness == 33
+
+
+def test_a_request_that_could_not_be_cleared_is_cleared_five_seconds_later(
+    started, monkeypatch, file
+):
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text('{"lcd-brightness": 90, "default-action": "save"}')
+    refused = refuse_the_clearing_write(monkeypatch, file)
+    tries, save_pending = [], JsonSettings.save_pending
+    seen = []
+
+    class Runtime(ManualRuntime):
+        def run_until_stopped(self):
+            started[-1].brightness, started[-1].report = 0, {}
+            seen.append(settings_in(file).get("default-action"))
+            for interval, callback in list(self.timers.values()):
+                if interval == 5000:
+                    callback()
+            seen.append(settings_in(file).get("default-action"))
+            seen.append(len(tries))
+
+    def counted(self):
+        tries.append(1)
+        save_pending(self)
+
+    monkeypatch.setattr(JsonSettings, "save_pending", counted)
+    monkeypatch.setattr(gnome, "GLibRuntime", Runtime)
+    assert gnome.main([]) == 0
+    assert len(refused) == 4
+    assert seen == ["save", None, 1]  # tried once each time, not twice
 
 
 def test_the_hub_does_not_start_while_old_settings_cannot_be_read(

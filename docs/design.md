@@ -348,6 +348,8 @@ Changes to a table setting are merged into the table as it is then, and there is
 one save of a setting at a time: what changes meanwhile goes out in the next one.
 Saving or loading the Default look waits for all of these, and is not asked for if
 one failed. From the click until the hub is done nothing else can be changed.
+After 15 seconds without that the page takes the request back, unlocks and says so,
+and it also says so if the hub carries it out after all.
 
 Konfusion checks every change against `settings-schema.json`, which
 `service/tools/make_settings_schema.py` makes from `core/settings_schema.py`. The
@@ -368,8 +370,8 @@ a request) and Konfusion, for its page. Both hold a lock on
 (`core/filelock.py`; Konfusion has the same code), so neither undoes the
 other's change, and both keep entries they do not know. If another program
 holds the lock for more than 2 seconds, or the file cannot be written, the
-hub logs that, uses the new value, and saves it later (on GNOME it tries every
-5 seconds; elsewhere at the next change or re-read). If the file's own value
+hub logs that, uses the new value, and saves it later (it tries at
+each slow tick, every 5 seconds, and when it stops). If the file's own value
 of that setting has changed by then, that one is newer and wins.
 
 On GNOME the settings used to be in GSettings (dconf). At a start without

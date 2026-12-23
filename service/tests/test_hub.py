@@ -29,6 +29,9 @@ class MemorySettings:
     def subscribe(self, callback):
         self.subscribers.append(callback)
 
+    def save_pending(self):
+        self.saved_again = getattr(self, "saved_again", 0) + 1
+
     def unsubscribe(self, callback):
         self.subscribers.remove(callback)
 
@@ -441,3 +444,13 @@ def test_gnome_waits_for_its_extension():
     source = __import__("inspect").getsource(gnome.main)
     assert "FOCUS_REPORT_WAIT_S" in source  # when: test_gnome_migrate.py
     assert "focus_report_hint=FOCUS_REPORT_HINT" in source
+
+
+def test_what_could_not_be_saved_is_saved_at_a_slow_tick_and_at_the_end():
+    settings = MemorySettings()
+    hub = Hub(settings, [])
+    hub.start()
+    hub.tick_slow()
+    assert settings.saved_again == 1
+    hub.stop()
+    assert settings.saved_again == 2

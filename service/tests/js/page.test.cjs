@@ -103,8 +103,22 @@ async function open({settings = {}, status = STATUS, tool = 'running', connect} 
             },
         },
     };
-    const timers = {setTimeout: fn => (k.timer = fn, 1), clearTimeout() {}};
-    const Kit = run(KIT, {document, URL, ...timers});
+    let ids = 0;
+    k.timers = new Map(); // the page's still going: id -> {run, ms}
+    const timers = {
+        setTimeout: (run, ms) => (k.timers.set(++ids, {run, ms}), ids),
+        clearTimeout: id => k.timers.delete(id),
+    };
+    /** Let every timer of at most `ms` go off. */
+    k.pass = async ms => {
+        for (const [id, timer] of [...k.timers]) {
+            if (timer.ms <= ms && k.timers.delete(id))
+                timer.run();
+        }
+        await settle();
+    };
+    // The kit's own ones only make its "Saved" go away again.
+    const Kit = run(KIT, {document, URL, setTimeout: () => 1, clearTimeout() {}});
     run(APP, {document, Kit, URL, Konfusion: {connect: connect ?? (async () => client)}, ...timers});
     await settle();
     if (listeners.live)
@@ -537,6 +551,123 @@ test('test_another_windows_request_holds_changes_back_too', async () => {
     assert.deepEqual(k.inputs().filter(el => !el.disabled && !el.hidden), []);
 });
 
+const TITLES = {save: 'Save current look as Default', load: 'Go back to the Default'};
+const LOOK = {'lcd-brightness': 70, 'device-brightness': {b: 1, a: 2}};
+
+/** The page after Save or Load was pressed and the hub said nothing for 15 seconds. */
+async function unanswered(action, {settings = {}, refuse = null, before = () => {}} = {}) {
+    const k = await open({settings: {'default-look': JSON.stringify(LOOK), ...settings}});
+    k.input('Auto', TITLES[action]).click();
+    await settle();
+    await k.pass(14999);
+    assert.equal(k.headline(), 'RGB Hub is working on the Default look…');
+    await before(k);
+    k.refuse = refuse;
+    await k.pass(15000);
+    k.refuse = null;
+    k.note = () => k.row('Auto', TITLES[action]).textContent;
+    return k;
+}
+
+for (const action of ['save', 'load']) {
+    test(`test_${action}_without_an_answer_unlocks_the_page_and_is_taken_back`, async () => {
+        const k = await unanswered(action);
+        // So that a hub that wakes up later doesn't do it over what is changed from now on.
+        assert.deepEqual(k.saves(), [{set: {'default-action': action}}, {set: {'default-action': ''}}]);
+        assert.match(k.note(), /RGB Hub didn’t answer, so the request was taken back/);
+        assert.match(k.headline(), /RGB Hub didn’t answer/);
+        await k.change(['OMEN-PC', 'Brightness', 0], 20);
+        assert.deepEqual(k.saves().at(-1), {set: {'lcd-brightness': 20}});
+        // Not at once: the hub must see that it was taken back, or a new one looks like the old.
+        assert.equal(k.input('Auto', TITLES[action]).disabled, true);
+        await k.pass(3000);
+        assert.equal(k.input('Auto', TITLES[action]).disabled, false);
+        assert.equal(k.timers.size, 0);
+        k.input('Auto', TITLES[action]).click();
+        await settle();
+        assert.equal(k.headline(), 'RGB Hub is working on the Default look…');
+        k.settings['default-action'] = '';
+        await k.live();
+        assert.equal(k.headline(), 'RGB Hub is running');
+        assert.equal(k.timers.size, 0);
+    });
+
+    test(`test_${action}_that_cannot_be_taken_back_is_said`, async () => {
+        const k = await unanswered(action, {refuse: 'the disk is full'});
+        assert.match(k.note(), /could not be taken back \(the disk is full\).*may still/);
+        await k.live(); // still asked for in the file
+        await k.change(['OMEN-PC', 'Brightness', 0], 20);
+        assert.deepEqual(k.saves().at(-1), {set: {'lcd-brightness': 20}});
+        k.settings['default-action'] = '';
+        await k.live();
+        assert.match(k.note(), /after all/);
+        assert.doesNotMatch(k.note(), /Saved as the Default|The Default is back/);
+        await k.pass(3000);
+        assert.equal(k.timers.size, 0);
+    });
+
+    test(`test_${action}_that_was_done_but_not_cleared_is_not_called_unanswered`, async () => {
+        const k = await unanswered(action, {
+            settings: {'lcd-brightness': 40},
+            before: async page => {
+                page.settings['device-brightness'] = {a: 2, b: 1};
+                if (action === 'load')
+                    page.settings['lcd-brightness'] = 70;
+                else
+                    page.settings['default-look'] = JSON.stringify({...LOOK, 'lcd-brightness': 40});
+                await page.live();
+            },
+        });
+        assert.match(k.note(), action === 'save' ? /Saved as the Default/ : /The Default is back/);
+        assert.equal(k.headline(), 'RGB Hub is running');
+        assert.equal(k.input('OMEN-PC', 'Brightness', 0).disabled, false);
+    });
+
+    test(`test_a_late_${action}_is_said`, async () => {
+        for (const how of ['push', 'reply']) {
+            const k = await unanswered(action);
+            await k.change(['OMEN-PC', 'Brightness', 0], 20);
+            assert.doesNotMatch(k.note(), /after all/); // the owner's own change
+            if (action === 'save')
+                k.settings['default-look'] = JSON.stringify({'lcd-brightness': 50});
+            else
+                k.settings['lcd-brightness'] = 70; // over the owner's 20
+            if (how === 'push')
+                await k.live();
+            else
+                await k.change(['OMEN-PC', 'Screen on'], false);
+            assert.match(k.note(), action === 'save'
+                ? /saved the Default after all.*may lack/ : /loaded the Default after all.*Check/, how);
+        }
+    });
+}
+
+test('test_time_limit_ends_with_the_request_and_waits_for_a_running_hub', async () => {
+    const k = await open();
+    assert.equal(k.timers.size, 0);
+    k.input('Auto', TITLES.save).click();
+    await settle();
+    assert.equal(k.timers.size, 1);
+    await k.live();
+    assert.equal(k.timers.size, 1);
+    await k.live({tool: {status: 'stopped'}, status: {}}); // it does it at its next start
+    assert.equal(k.timers.size, 0);
+    await k.live();
+    assert.equal(k.timers.size, 1);
+    k.settings['default-action'] = '';
+    await k.live();
+    assert.equal(k.timers.size, 0);
+    assert.match(k.row('Auto', TITLES.save).textContent, /Saved as the Default/);
+});
+
+test('test_another_windows_unanswered_request_unlocks_too', async () => {
+    const k = await open({settings: {'default-action': 'load'}});
+    await k.pass(15000);
+    assert.deepEqual(k.saves(), [{set: {'default-action': ''}}]);
+    assert.equal(k.input('OMEN-PC', 'Brightness', 0).disabled, false);
+    assert.match(k.row('Auto', TITLES.load).textContent, /didn’t answer/);
+});
+
 test('test_rows_follow_the_effect', async () => {
     const k = await open({settings: {'device-modes': {'HP Omen 30L': 'Breathing'}}});
     const hidden = () => ['Speed', 'Brightest', 'Dimmest', 'All', 'Front logo']
@@ -588,7 +719,6 @@ test('test_connecting_is_tried_again', async () => {
     }});
     assert.equal(k.headline(), 'Konfusion is not answering');
     assert.equal(tries, 1);
-    k.timer();
-    await settle();
+    await k.pass(2000);
     assert.equal(tries, 2);
 });
