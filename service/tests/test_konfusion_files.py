@@ -809,7 +809,9 @@ def installed(tmp_path):
     (venv / "pyvenv.cfg").write_text(f"home = {Path(sys.executable).resolve().parent}\n")
     (tmp_path / "rgbhub/current").symlink_to(f"versions/{A}")
     program = tmp_path / "openrgb"
-    names = json.dumps({"Detectors": {"detectors": {f"Detector {i}": True for i in range(200)}}})
+    names = json.dumps(
+        {"Detectors": {"detectors": dict.fromkeys(["HP Omen 30L", *map(str, range(200))], True)}}
+    )
     program.write_text(
         f'#!/bin/sh\necho "$*" >> \'{tmp_path}/scans\'\n[ -n "$LEARNS_NOTHING" ] && exit 0\n'
         f"printf '%s' '{names}' > \"$2/OpenRGB.json\"\n"
@@ -867,6 +869,7 @@ def test_a_scan_that_learned_nothing_is_said(installed):
     home, env = installed
     command = shlex.split(ask_how(home).strip().splitlines()[-1])
     done = answer(command, env | {"LEARNS_NOTHING": "1"}, "scan")
+    assert not (home / "cfg dir/openrgb-program").exists()
     assert done.returncode != 0 and "case lights stay off" in done.stderr
     assert openrgb.why_unsafe_to_start(home / "cfg dir", env["OPENRGB"])
 

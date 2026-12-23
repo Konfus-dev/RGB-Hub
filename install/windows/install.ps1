@@ -86,11 +86,6 @@ function Get-Steps([string]$State, [bool]$Repair) {
     return @()
 }
 
-function Test-KonfusionRunsIt([string]$AppData) {
-    # Is RGB Hub switched on in Konfusion? (Then its manifest is in Konfusion's folder.)
-    return (Test-Path -LiteralPath (Join-Path $AppData 'Konfusion\plugins\rgbhub.toml'))
-}
-
 function Read-Pins([string]$Path) {
     $pins = Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json
     foreach ($part in @($pins.python, $pins.pip)) {
@@ -222,8 +217,11 @@ try {
         Say 'Konfusion manages RGB-Hub on this PC; use Konfusion''s Settings. (-Repair installs it on its own.)'
         exit 0
     }
-    if (Test-KonfusionRunsIt $env:APPDATA) {
-        throw 'Konfusion runs RGB Hub on this PC, and two would get in each other''s way. Switch RGB Hub off in Konfusion''s Settings first, then run this again.'
+    $manifest = Join-Path $env:APPDATA 'Konfusion\plugins\rgbhub.toml'  # there while it is on in Konfusion
+    if (Test-Path -LiteralPath $manifest) {
+        throw ('Konfusion runs RGB Hub on this PC, and two would get in each other''s way. ' +
+            'Switch RGB Hub off in Konfusion''s Settings first, then run this again. ' +
+            "If Konfusion is no longer installed, delete $manifest and run this again.")
     }
     $tasksThere = @($Tasks | Where-Object { Get-ScheduledTask -TaskName $_ -ErrorAction SilentlyContinue }).Count -eq $Tasks.Count
     $found = Get-InstallState $root $tasksThere

@@ -16,10 +16,13 @@ OpenRGB runs any detector its config does not name, so a newer OpenRGB with
 new detectors could probe the RAM after all. The config is therefore tied to
 the OpenRGB program it was made with:
 
-    ... --record-program <config folder> [program]
-                                           remember the installed OpenRGB (the installer does this)
+    ... --record-program <config folder>   remember the installed OpenRGB (the installer does this)
     ... --check-program <config folder>    fail if OpenRGB has changed since, or the
                                            config has lost its detector list (run before each start)
+
+install/openrgb-detector-scan.sh, which does the one full scan, runs `--prepare-scan
+<config folder> <program>` before it and `--finish-scan` with what that printed and
+OpenRGB's exit code after it: only a scan that wrote its list is recorded.
 
 Konfusion starts the server with `--run`: writes the config (learning from
 ~/.config/OpenRGB too), makes the same check, and then becomes OpenRGB.
@@ -45,6 +48,8 @@ DETECTORS = ("HP Omen 30L",)
 PROGRAM = "/usr/bin/openrgb"  # what `--run` starts
 CONFIG_FILE = "OpenRGB.json"
 PROGRAM_STAMP = "openrgb-program"
+BEFORE_SCAN = "OpenRGB.json.before-scan"
+TIMED_OUT = 124  # what `timeout` exits with
 
 # OpenRGB 0.9 has a few hundred detectors. A config naming fewer than this
 # has lost its list (never made, deleted, or rebuilt after it was corrupted),
@@ -127,7 +132,10 @@ def program_unchanged(folder: Path, program: str | None = None) -> bool:
 
 def _detectors(folder: Path) -> dict:
     """The config's detector table in `folder`: name -> switched on."""
-    detectors = _read(folder / CONFIG_FILE).get("Detectors", {}).get("detectors", {})
+    try:
+        detectors = _read(folder / CONFIG_FILE)["Detectors"]["detectors"]
+    except (KeyError, TypeError):
+        return {}
     return detectors if isinstance(detectors, dict) else {}
 
 
@@ -162,6 +170,49 @@ def why_unsafe_to_start(
     return None
 
 
+def prepare_scan(folder: Path, program: str) -> str:
+    """Before the full scan; returns what finish_scan needs to know of the program.
+
+    Its exit code proves nothing: which ones are normal is not documented. The list does.
+    OpenRGB adds the detectors its config does not name, but may leave a config alone
+    that names them all. So the case lights' name is taken out: when it is back, OpenRGB
+    has written its list. (A detector that is not named is on, as this one is to be.)"""
+    config, saved = folder / CONFIG_FILE, folder / BEFORE_SCAN
+    write_config(folder, DETECTORS, [saved])  # `saved`: left by a scan that was ended
+    os.replace(config, saved)
+    data = _read(saved)
+    for name in DETECTORS:
+        del data["Detectors"]["detectors"][name]
+    config.write_text(json.dumps(data, indent=4, sort_keys=True))
+    return program_fingerprint(program)
+
+
+def finish_scan(folder: Path, program: str, before: str, status: int) -> str | None:
+    """After the full scan: switch the new detectors off and record the program it was
+    done with. If OpenRGB did not write its list, that is returned in words, and the
+    config and the record are as they were."""
+    config, saved = folder / CONFIG_FILE, folder / BEFORE_SCAN
+    known = _detectors(folder)
+    wrote = len(known) >= MIN_KNOWN_DETECTORS and all(name in known for name in DETECTORS)
+    if wrote and program_fingerprint(program) == before:
+        write_config(folder, DETECTORS, [saved])
+        (folder / PROGRAM_STAMP).write_text(before + "\n")
+        saved.unlink()
+        return None
+    os.replace(saved, config)
+    if wrote:
+        why = "OpenRGB was updated during the scan"
+    else:
+        ended = f"ended with exit code {status}"
+        if status == TIMED_OUT:
+            ended = "was stopped after 2 minutes"
+        why = f"OpenRGB {ended} without writing its complete list of detectors"
+    return (
+        f"The scan failed: {why}. Nothing was recorded, so the case lights stay off.\n"
+        "Restart the PC first, because the RAM lights may be jammed now. Then run this again."
+    )
+
+
 def scan_script() -> Path:
     """install/openrgb-detector-scan.sh of this version. An installed package is in the
     version's .venv, away from it; without a venv this is the checkout."""
@@ -174,7 +225,7 @@ def scan_script() -> Path:
 def how_to_scan(folder: Path) -> str:
     """The one full hardware scan OpenRGB needs, which asks the owner first. Only a
     terminal can: nothing here ever starts it."""
-    command = shlex.join(["bash", str(scan_script()), str(folder), "--finish"])
+    command = shlex.join(["bash", str(scan_script()), str(folder)])
     return (
         "Only the case lights are missing until then; everything else works.\n"
         "It takes one full hardware scan, which can jam the RAM lights (and the RAM's "
@@ -205,7 +256,11 @@ if __name__ == "__main__":
     if sys.argv[1] == "--run":
         sys.exit(run())
     elif sys.argv[1] == "--record-program":
-        record_program(Path(sys.argv[2]), *sys.argv[3:4])
+        record_program(Path(sys.argv[2]))
+    elif sys.argv[1] == "--prepare-scan":
+        print(prepare_scan(Path(sys.argv[2]), sys.argv[3]))
+    elif sys.argv[1] == "--finish-scan":
+        sys.exit(finish_scan(Path(sys.argv[2]), sys.argv[3], sys.argv[4], int(sys.argv[5])))
     elif sys.argv[1] == "--check-program":
         reason = why_unsafe_to_start(Path(sys.argv[2]))
         if reason:

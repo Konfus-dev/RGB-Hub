@@ -50,6 +50,8 @@ fi
 if [[ -e "$HOME/.config/konfusion/plugins/rgbhub.toml" ]]; then
     echo "Konfusion runs RGB Hub on this PC, and two would get in each other's way." >&2
     echo "Switch RGB Hub off in Konfusion's Settings first, then run this again." >&2
+    echo "If Konfusion is no longer installed, delete $HOME/.config/konfusion/plugins/rgbhub.toml" >&2
+    echo "and run this again." >&2
     exit 1
 fi
 
@@ -156,24 +158,19 @@ if [[ -e "$orgb/openrgb-program" ]] && ! "$py" -m rgbhub.platforms.linux.openrgb
 fi
 if (( known < 100 || rescan )); then
     # OpenRGB only writes down the names of its detectors after one full
-    # hardware scan. Do that scan once (only with the owner's say-so), then
-    # switch the detectors off.
+    # hardware scan. Do that scan once (only with the owner's say-so). The script
+    # then switches the detectors off, and records this OpenRGB if the scan worked:
+    # started without that list it would probe everything, RAM included, at every login.
     systemctl --user stop openrgb-server.service 2>/dev/null || true
     if ! bash "$src/install/openrgb-detector-scan.sh" "$orgb" $allow_scan; then
-        echo "ERROR: OpenRGB is not set up, so the case lights stay off. Run this script" >&2
-        echo "       again and type 'scan', or add --allow-detector-scan." >&2
+        echo "ERROR: OpenRGB is not set up, so the case lights stay off (see above). To" >&2
+        echo "       try again, run this script again and type 'scan', or add" >&2
+        echo "       --allow-detector-scan. Without OpenRGB: sudo bash install/setup.sh" >&2
         exit 1
     fi
-    known="$("$py" -m rgbhub.platforms.linux.openrgb "$orgb")"
-    if (( known < 100 )); then
-        # Starting OpenRGB without that list would let it probe everything,
-        # RAM included, at every login. Better to stop here.
-        echo "ERROR: could not get OpenRGB's detector list (is openrgb installed?)." >&2
-        echo "       Run 'sudo bash install/setup.sh' first, then this script again." >&2
-        exit 1
-    fi
+else
+    "$py" -m rgbhub.platforms.linux.openrgb --record-program "$orgb"
 fi
-"$py" -m rgbhub.platforms.linux.openrgb --record-program "$orgb"
 
 # The RAM helper runs as root from its own copy, which only setup.sh updates.
 installed_helper=/usr/local/lib/rgbhub/rgbhub_ram_helper.py

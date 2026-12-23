@@ -180,7 +180,7 @@ def test_the_check_the_unit_runs_refuses_a_lost_list(tmp_path):
 
 def test_the_installer_uses_the_same_threshold():
     text = (REPO / "install" / "install-user.sh").read_text()
-    assert text.count(f"known < {MIN_KNOWN_DETECTORS}") == 2
+    assert text.count(f"known < {MIN_KNOWN_DETECTORS}") == 1
     assert openrgb.MIN_KNOWN_DETECTORS == 100
 
 

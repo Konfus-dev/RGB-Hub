@@ -96,12 +96,14 @@ are for a PC without it. What it uses is in
   OpenRGB was updated. Until then only the case lights are missing. The scan can
   jam the RAM lights until you restart the PC, so Konfusion never starts it: when
   you are ready, run the one command that the log of "OpenRGB server (case
-  lights)" shows in a terminal. It asks first; restart the PC afterwards.
+  lights)" shows in a terminal. It asks first; restart the PC afterwards. If the
+  scan fails it says so and the case lights stay off: restart, then try again.
 
 To install RGB Hub on its own all the same, switch it off in Konfusion's
 Settings first, then run `install-user.sh --standalone`, or `install.ps1
 -Repair` on Windows. While it is on in Konfusion both refuse: two hubs would
-run at once.
+run at once. (If you removed Konfusion and they still refuse, they name the
+file it left behind; delete that.)
 
 ## Install on a GNOME desktop (Ubuntu)
 

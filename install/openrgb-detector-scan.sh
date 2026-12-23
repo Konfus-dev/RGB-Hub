@@ -4,11 +4,10 @@
 # The one full OpenRGB hardware scan, run by install-user.sh when OpenRGB's
 # list of detectors is missing or OpenRGB has been updated:
 #
-#     bash install/openrgb-detector-scan.sh <OpenRGB config folder> [--yes | --finish]
+#     bash install/openrgb-detector-scan.sh <OpenRGB config folder> [--yes]
 #
-# --finish: asks as well, and then also switches the detectors off and remembers
-# this OpenRGB, which install-user.sh does itself. Where Konfusion runs RGB Hub,
-# the log of its OpenRGB server gives this command to the owner.
+# Where Konfusion runs RGB Hub, the log of its OpenRGB server gives this
+# command to the owner.
 #
 # OpenRGB only writes down the names of its detectors after running them
 # all once; after that, every one but the case-light board is switched off.
@@ -23,20 +22,17 @@ set -euo pipefail
 
 folder="${1:-}"
 if [[ -z "$folder" ]]; then
-    echo "Usage: bash install/openrgb-detector-scan.sh <OpenRGB config folder> [--yes | --finish]" >&2
+    echo "Usage: bash install/openrgb-detector-scan.sh <OpenRGB config folder> [--yes]" >&2
     exit 2
 fi
-openrgb="${OPENRGB:-openrgb}"
-finish=
-if [[ "${2:-}" == --finish ]]; then
-    finish=1
-    openrgb="${OPENRGB:-/usr/bin/openrgb}"  # the one Konfusion starts
-    python="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.venv/bin/python"
-    if [[ ! -x "$python" ]]; then
-        echo "Not scanning: there is no $python to finish with." >&2
+openrgb="${OPENRGB:-/usr/bin/openrgb}"  # the one the server is started from
+python="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.venv/bin/python"
+for needed in "$openrgb" "$python"; do
+    if [[ ! -x "$needed" ]]; then
+        echo "Not scanning: $needed is not installed." >&2
         exit 1
     fi
-fi
+done
 
 cat >&2 <<'EOF'
 
@@ -50,12 +46,8 @@ EOF
 
 if [[ "${2:-}" != --yes ]]; then
     if [[ ! -t 0 ]]; then
-        if [[ -n "$finish" ]]; then
-            echo "Not scanning: nobody to ask. Run this in a terminal." >&2
-        else
-            echo "Not scanning: nobody to ask. Run the installer in a terminal, or pass" >&2
-            echo "--allow-detector-scan to install-user.sh to agree in advance." >&2
-        fi
+        echo "Not scanning: nobody to ask. Run this in a terminal, or pass" >&2
+        echo "--allow-detector-scan to install-user.sh to agree in advance." >&2
         exit 1
     fi
     read -r -p "Type 'scan' to run it now, anything else to stop: " answer
@@ -65,13 +57,10 @@ if [[ "${2:-}" != --yes ]]; then
     fi
 fi
 
-timeout 120 "$openrgb" --config "$folder" --noautoconnect --list-devices >/dev/null 2>&1 || true
-
-[[ -n "$finish" ]] || exit 0
-known="$("$python" -m rgbhub.platforms.linux.openrgb "$folder")"
-if (( known < 100 )); then
-    echo "OpenRGB did not write down its detectors, so the case lights stay off." >&2
-    exit 1
-fi
-"$python" -m rgbhub.platforms.linux.openrgb --record-program "$folder" "$openrgb"
-echo "Done. Restart the PC now: the case lights and the RAM lights work after that."
+# Only a scan that wrote its list is recorded, however it ended (see prepare_scan).
+settings=("$python" -m rgbhub.platforms.linux.openrgb)
+before="$("${settings[@]}" --prepare-scan "$folder" "$openrgb")"
+status=0
+timeout 120 "$openrgb" --config "$folder" --noautoconnect --list-devices >/dev/null 2>&1 || status=$?
+"${settings[@]}" --finish-scan "$folder" "$openrgb" "$before" "$status"
+echo "Done: the case lights can be used. Restart the PC soon; the RAM lights may be jammed until then."

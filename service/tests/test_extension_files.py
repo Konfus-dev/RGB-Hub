@@ -82,6 +82,8 @@ def test_standalone_is_refused_while_konfusion_runs_rgb_hub(tmp_path):
         done = run_installer(tmp_path, *args)
         assert done.returncode == 1 and "main" not in done.stderr
         assert "Switch RGB Hub off in Konfusion's Settings first" in done.stderr
+        # For who removed Konfusion and has that file left.
+        assert f"If Konfusion is no longer installed, delete {manifest}" in done.stderr
         assert os.listdir(tmp_path / "home") == [".config"]  # nothing was done
     manifest.unlink()
     assert "has no 'main' branch" in run_installer(tmp_path, "--standalone").stderr

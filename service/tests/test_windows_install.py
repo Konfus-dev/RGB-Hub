@@ -1327,6 +1327,8 @@ def test_install_ps1_leaves_a_pc_where_konfusion_runs_rgb_hub(tmp_path):
     done = run()
     assert done.returncode == 1 and marker.exists()
     assert "Switch RGB Hub off in Konfusion's Settings first" in done.stdout
+    assert "If Konfusion is no longer installed, delete" in done.stdout
+    assert str(manifest) in done.stdout.replace("\\", "/")
     manifest.unlink()
     shutil.copy(INSTALL / "windows/pins.json", tmp_path)
     assert "went on" in run().stdout
