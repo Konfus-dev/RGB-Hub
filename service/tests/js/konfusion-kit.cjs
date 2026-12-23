@@ -1,4 +1,4 @@
-// Konfusion's kit, copied from its repo at 433e093 (Hub/konfusion/web/kit.js) for page.test.cjs.
+// Konfusion's kit, copied from its repo at 2081b95 (Hub/konfusion/web/kit.js) for page.test.cjs.
 // Konfusion serves its own to the page; this copy is never installed or edited. Renew it when the
 // page needs something newer.
 // Konfusion's kit: the controls the window and the plugins' pages are built from. Its look is
@@ -154,7 +154,8 @@ const Kit = (() => {
   //   spec: what control() takes, with label and hint;  value: what is saved now
   //   save(wanted) -> a promise of the value as it is now saved; an error of it is shown
   // -> { el, setDisabled(b), show(value) }. show: the value as Konfusion has it now, at any time; it
-  // is not written over what the user is changing, nor while a save is on its way.
+  // is not written over what the user is changing, nor while a save is on its way. A row that is
+  // disabled says what is saved.
   function settingRow(spec, { id = "kit-field-" + (++uid), value, save }) {
     const c = control(spec, id);
     const line = row({ title: spec.label, subtitle: spec.hint, controls: [c] });
@@ -203,10 +204,13 @@ const Kit = (() => {
     }
     return {
       el: line.el,
-      setDisabled: line.setDisabled,
+      setDisabled(b) {
+        line.setDisabled(b);
+        if (b && !saving) write();      // nobody can finish changing it now
+      },
       show(now) {
         saved = now;
-        if (!saving && saved !== shown && c.read() === untouched) write();
+        if (!saving && (c.input.disabled || (saved !== shown && c.read() === untouched))) write();
       },
     };
   }
@@ -350,6 +354,8 @@ const Kit = (() => {
     const strip = h("div", { class: "picture-recent", role: "group", "aria-label": "Used before", hidden: true });
     const el = h("div", { class: "picture" }, head.el, h("div", { class: "picture-preview" }, preview), strip);
 
+    const fileName = (path) => path.split(/[\\/]/).pop();
+
     function picture(path) {
       if (!pictures.has(path)) {
         const made = Promise.resolve(path).then(url).catch(() => {
@@ -372,8 +378,8 @@ const Kit = (() => {
 
     function thumb(path) {
       if (!thumbs.has(path)) {
-        thumbs.set(path, h("button", { type: "button", on: { click: () => attempt(() => onPick(path)) } },
-          h("img", { alt: "" })));
+        thumbs.set(path, h("button", { type: "button", title: fileName(path),
+          on: { click: () => attempt(() => onPick(path)) } }, h("img", { alt: fileName(path) })));
       }
       return thumbs.get(path);
     }
@@ -387,7 +393,6 @@ const Kit = (() => {
         refill(strip, buttons);
       }
       buttons.forEach((b, i) => {
-        b.setAttribute("aria-label", "Picture " + (i + 1) + " used before");
         b.setAttribute("aria-pressed", String(paths[i] === value));
         b.disabled = working || disabled;
         show(b.children[0], paths[i]);
@@ -395,7 +400,7 @@ const Kit = (() => {
       strip.hidden = paths.length <= 1;
       choose.disabled = working || disabled;
       clear.disabled = working || disabled || !value;
-      head.setSubtitle(working ? "One moment…" : value ? value.split(/[\\/]/).pop() : "None");
+      head.setSubtitle(working ? "One moment…" : value ? fileName(value) : "None");
       if (error !== said) head.setNote(said = error, "error");
       for (const path of thumbs.keys()) if (!paths.includes(path)) thumbs.delete(path);
       for (const [path, made] of pictures) {
